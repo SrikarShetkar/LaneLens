@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "LaneLens – Vehicle Speed Monitoring System",
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "concurrently -n \"SERVER,CLIENT\" -c \"blue,green\" \"node server/index.js\" \"vite\"",
     "server": "node server/index.js",

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,9 +8,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const dataDir = path.join(__dirname, 'data');
-fs.mkdirSync(dataDir, { recursive: true });
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
-const dbPath = process.env.DB_PATH || path.join(dataDir, 'monitoring.db');
+// Vercel Functions have a read-only project filesystem; /tmp is writable but
+// ephemeral. Use the local server/data directory during normal development.
+const defaultDbPath = isServerless
+  ? path.join(os.tmpdir(), 'lanelens-monitoring.db')
+  : path.join(dataDir, 'monitoring.db');
+
+const dbPath = process.env.DB_PATH || defaultDbPath;
+fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
 const db = new DatabaseSync(dbPath);
 
 db.exec(`

@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { SERVER_CONFIG } from './config.js';
@@ -22,6 +24,14 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Unexpected server error.', details: err.message });
 });
 
-app.listen(SERVER_CONFIG.port, () => {
-  console.log(`${SERVER_CONFIG.projectName} backend running on http://localhost:${SERVER_CONFIG.port}`);
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule && !process.env.VERCEL) {
+  app.listen(SERVER_CONFIG.port, () => {
+    console.log(`${SERVER_CONFIG.projectName} backend running on http://localhost:${SERVER_CONFIG.port}`);
+  });
+}
+
+export default app;
