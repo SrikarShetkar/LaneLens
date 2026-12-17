@@ -4,6 +4,12 @@ node_modules/
 # Production build output
 dist/
 
+# Runtime media, evidence, and downloaded model weights
+server/storage/
+computer-vision/*.pt
+computer-vision/__pycache__/
+__pycache__/
+
 # SQLite runtime database files
 server/data/*.db
 server/data/*.db-*

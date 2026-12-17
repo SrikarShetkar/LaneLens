@@ -1,9 +1,9 @@
 import { NavLink } from 'react-router-dom';
 
 const NAV_ITEMS = [
-  { to: '/', label: 'Monitoring', end: true },
-  { to: '/demo-controls', label: 'Simulator' },
-  { to: '/review-queue', label: 'Review Queue', showBadge: true },
+  { to: '/', label: 'Monitor', end: true },
+  { to: '/challans', label: 'Challans' },
+  { to: '/settings', label: 'Settings' },
 ];
 
 export default function Navbar({ pendingReviewCount = 0 }) {
@@ -37,7 +37,7 @@ export default function Navbar({ pendingReviewCount = 0 }) {
 
         <div className="topbar-right">
           <span className="sim-dot" aria-hidden="true" />
-          <span>Simulation mode</span>
+          <span>Live detection</span>
         </div>
       </div>
     </header>
