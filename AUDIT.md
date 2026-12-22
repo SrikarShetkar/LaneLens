@@ -41,3 +41,17 @@ and Git object history were excluded. Review is not a security certification.
   challan issuance is not supported. Internal evidence review is not legal enforcement.
 - Evaluate dependency advisories and model/dataset licensing independently.
 - Docker deployment files provided but no Docker engine available in audit environment.
+
+
+## Browser CV follow-up
+
+Replaced the static Vercel deployment notice with a browser-local recorded-video workflow:
+COCO-SSD detection, conservative two-gate speed calculation, Tesseract.js registration
+OCR candidates, manual registration review, and downloadable prototype challan documents
+plus evidence JSON. Preserved the full backend implementation. Added four algorithm tests
+(gate intersection, speed/threshold, incomplete tracks, and review gating).
+
+Limits: first 30 seconds at 5 Hz; stationary single-lane clips; operator-measured calibration;
+heuristic vehicle crop OCR (not a dedicated plate detector); client-local ephemeral state;
+model downloads require internet. No automatic official challans or owner-contact lookup.
+The browser runtime requires real-video and physical accuracy acceptance testing.

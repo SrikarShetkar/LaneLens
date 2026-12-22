@@ -213,11 +213,34 @@ development. Never use `LANELENS_AUTH_DISABLED` in production.
 
 ## Deployment
 
-The Vercel project serves the React frontend. If `VITE_API_BASE` is absent,
-the deployed frontend deliberately displays **Backend not connected** rather than
-pretending that tracking or violations are operational. When a secured HTTPS API
-is available, set `VITE_API_BASE=https://your-api.example/api` in Vercel and rebuild;
-set the API's `CORS_ORIGIN` to the exact frontend origin.
+### Vercel browser CV prototype (no hosted backend required)
+
+When deployed with `VITE_VERCEL_FRONTEND=true` and no API base, LaneLens opens a
+functional browser-only monitoring workspace, not a placeholder. Upload a local
+MP4/WebM stationary road-camera video, mark gate A and B across the same lane,
+enter their independently measured real-world separation and a configured test
+speed limit, then confirm calibration and Analyze. It processes the first 30
+seconds at 5 samples/second using TensorFlow.js COCO-SSD (lite MobileNet vehicle
+detection), locally associates tracks, interpolates line crossings in media
+timestamps and estimates speed in km/h. A candidate is flagged only when a
+sampling-based conservative estimate is above the configured limit. This is not
+a statistically calibrated confidence interval or physical accuracy guarantee.
+
+Tesseract.js tries OCR on lower/central vehicle crops. The operator must visually
+confirm or correct the registration using the crop; unreadable plates never
+produce a confirmed record. Reviewed overspeed records generate downloadable
+prototype challan documents (HTML, printable to PDF) and JSON evidence. The app
+does not upload videos/plates or perform real owner lookup, official issuance,
+fine collection, or SMS. Records are in-memory per browser session. Model and OCR
+assets download from their public distribution servers on first use; network
+access and sufficient device compute are required. The browser implementation
+is an alternative prototype, not a replacement for the preserved YOLO/FastAPI
+pipeline. Camera motion must be manually excluded, and real-world speed/OCR
+accuracy and cross-browser behavior remain unvalidated.
+
+When the secured backend is available, set
+`VITE_API_BASE=https://your-api.example/api` in Vercel and rebuild; set the
+API's `CORS_ORIGIN` to the exact frontend origin.
 
 **Use a persistent single-host deployment for the real application.**
 The Express backend passes local video/output paths to FastAPI, so two isolated

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import Navbar from './components/Navbar';
@@ -9,6 +9,7 @@ import Settings from './pages/Settings';
 import { fetchAuthStatus, fetchCurrentUser, logout } from './services/operationsService';
 import './App.css';
 
+const BrowserMonitoring = lazy(() => import('./pages/BrowserMonitoring.jsx'));
 const FRONTEND_PREVIEW = import.meta.env.VITE_VERCEL_FRONTEND === 'true' && !import.meta.env.VITE_API_BASE;
 
 export default function App() {
@@ -60,20 +61,7 @@ export default function App() {
   }
 
   if (FRONTEND_PREVIEW) {
-    return (
-      <div className="boot-screen">
-        <div className="boot-card" style={{ maxWidth: 520 }}>
-          <span className="operations-eyebrow">LaneLens · Deployment preview</span>
-          <h1>Vehicle speed monitoring</h1>
-          <p>The reviewed frontend is deployed. The live workspace requires a secured Express backend, persistent evidence storage, and the Python computer vision service.</p>
-          <div className="alert alert-warning" role="status">
-            <AlertCircle size={20} />
-            <span>Backend not connected. Camera capture, speed measurements, owner registration and violation workflows are disabled.</span>
-          </div>
-          <p className="muted-copy">Internal review prototype only. No government integration or official enforcement capability is configured.</p>
-        </div>
-      </div>
-    );
+    return <Suspense fallback={<div className="boot-screen"><div className="boot-card">Loading LaneLens…</div></div>}><BrowserMonitoring/></Suspense>;
   }
   if (checking) {
     return (
