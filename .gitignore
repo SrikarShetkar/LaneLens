@@ -4,6 +4,12 @@ node_modules/
 # Production build output
 dist/
 
+# Runtime media, evidence, and downloaded model weights
+server/storage/
+computer-vision/*.pt
+computer-vision/__pycache__/
+__pycache__/
+
 # SQLite runtime database files
 server/data/*.db
 server/data/*.db-*
@@ -11,6 +17,7 @@ server/data/*.db-*
 # Environment & logs
 .env
 .env.*
+!.env.example
 *.log
 npm-debug.log*
 
@@ -19,3 +26,8 @@ npm-debug.log*
 Thumbs.db
 .vscode/*
 !.vscode/extensions.json
+
+# Hosting and local model files
+.vercel/
+models/
+*.sqlite*
