@@ -271,3 +271,16 @@ real tracking under occlusion/crowds, real camera vibration/lighting/shadows, mo
 cameras, RTSP sources, production HTTPS/CORS/auth, real Indian plate OCR, and legal
 enforcement authority. These require real-world tests and authorized integrations before
 any production enforcement claim.
+
+### Browser workflow — multiple clips and evidence
+For a recording longer than 30 seconds, select an analysis start in seconds and
+run the next 30-second window. Vehicle tracking and measured gate crossings
+must occur within one window. Changing calibration or the analysis window
+invalidates pending measurements, not previously generated prototype records.
+The Monitoring and Challans tabs preserve the loaded video. Generated records
+retain their own evidence images, original file name, calibration endpoints,
+distance, direction, media time and travel time, independent of later clips.
+Export JSON or the printable HTML before refreshing/closing the tab; there is
+intentionally no persistent storage of identifiable footage or plate records
+on the public demo. OCR can also inspect a second vehicle frame, but a human
+must verify the registration from visible evidence.

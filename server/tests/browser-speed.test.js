@@ -36,3 +36,16 @@ test('challan requires confirmed registration and conservative overspeed',()=>{
  assert.throws(()=>createPrototypeChallan({...event,overspeed:false},'TS09AB1234',true));
  assert.match(createPrototypeChallan(event,'TS09AB1234',true).type,/NOT AN OFFICIAL NOTICE/);
 });
+
+test('invalid coordinates and gate reversal cannot produce a measurement',()=>{
+ assert.equal(validateGates([{x:NaN,y:.3},...gates.slice(1)]),false);
+ assert.equal(validateGates([{x:-.1,y:.3},...gates.slice(1)]),false);
+ const tracker=createSpeedTracker({points:gates,distance:20,limit:40});
+ const bottoms=[.16,.22,.28,.34,.28,.22,.28,.34,.40,.46,.52,.58,.64,.70,.76];
+ const results=bottoms.flatMap((bottom,i)=>tracker.update([{class:'car',score:.9,bbox:[.43,bottom-.18,.14,.18]}],i*.2).events);
+ assert.deepEqual(results,[]);
+});
+test('non-finite measurement cannot create a prototype record',()=>{
+ const event=measure(40)[0];
+ for(const field of ['speed','limit','at','lower'])assert.throws(()=>createPrototypeChallan({...event,[field]:NaN},'ZZ99AA1234',true));
+});

@@ -19,7 +19,7 @@ export function intersectionFraction(start, end, gate) {
   return t > 0 && t <= 1 && u >= 0 && u <= 1 ? t : null;
 }
 export function validateGates(points) {
-  if (points.length !== 4) return false;
+  if (!Array.isArray(points) || points.length !== 4 || points.some(p=>!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.x>1||p.y<0||p.y>1)) return false;
   if (Math.hypot(points[0].x-points[1].x,points[0].y-points[1].y) < .08 || Math.hypot(points[2].x-points[3].x,points[2].y-points[3].y) < .08) return false;
   const a = sub(points[1],points[0]), b = sub(points[3],points[2]);
   const denom = cross(a,b);
@@ -68,7 +68,9 @@ export function createSpeedTracker({points,distance,limit,interval=.2}) {
         for(const {index,fraction} of crossings){
           const at=tr.time+fraction*(time-tr.time);
           if(!tr.first){tr.first={gate:index,time:at};continue;}
-          if(tr.first.gate===index || tr.finished)continue;
+          if(tr.finished)continue;
+          // Re-crossing the first gate invalidates this measurement (turnaround or jitter).
+          if(tr.first.gate===index){tr.ambiguous=true;continue;}
           tr.finished=true;
           const seconds=at-tr.first.time, speed=distance/seconds*3.6, lower=distance/(seconds+interval)*3.6, upper=seconds>interval?distance/(seconds-interval)*3.6:Infinity;
           if(!tr.ambiguous && tr.samples>=4 && seconds>=Math.max(.6,interval*3) && Number.isFinite(speed) && speed>=2 && speed<=250){
@@ -84,6 +86,6 @@ export function createSpeedTracker({points,distance,limit,interval=.2}) {
 }
 export function createPrototypeChallan(event,plate,confirmed) {
   const registration=normalizePlate(plate);
-  if(!event?.overspeed || !Number.isFinite(event.lower) || event.lower<=event.limit || !platePattern.test(registration) || !confirmed) throw new Error('A measured overspeed and visually confirmed registration are required.');
+  if(!event?.overspeed || !Number.isFinite(event.speed) || !Number.isFinite(event.limit) || !Number.isFinite(event.at) || !Number.isFinite(event.lower) || event.lower<=event.limit || !platePattern.test(registration) || !confirmed) throw new Error('A measured overspeed and visually confirmed registration are required.');
   return {reference:'LL-DEMO-'+globalThis.crypto.randomUUID().split('-')[0].toUpperCase(),type:'PROTOTYPE CHALLAN — NOT AN OFFICIAL NOTICE',registration,vehicle:event.vehicle,speedKmh:Math.round(event.speed*10)/10,conservativeSpeedKmh:Math.round(event.lower*10)/10,limitKmh:event.limit,mediaTimeSeconds:Math.round(event.at*100)/100,generatedAt:new Date().toISOString(),plateSource:event.plate&&registration===event.plate?'OCR, manually confirmed':'Operator corrected from evidence'};
 }

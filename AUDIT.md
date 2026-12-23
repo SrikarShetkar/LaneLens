@@ -55,3 +55,21 @@ Limits: first 30 seconds at 5 Hz; stationary single-lane clips; operator-measure
 heuristic vehicle crop OCR (not a dedicated plate detector); client-local ephemeral state;
 model downloads require internet. No automatic official challans or owner-contact lookup.
 The browser runtime requires real-video and physical accuracy acceptance testing.
+
+### Browser workflow completion
+- Preserved the loaded video and analysis when switching to generated records.
+- Retained record-specific evidence and calibration metadata when replacing clips.
+- Added selectable 30-second analysis windows for longer recordings, reset stale
+  analysis when calibration changes, and rejected gate re-crossings/invalid geometry.
+- Improved alternate frame and single-line OCR attempts; manual verification
+  remains mandatory. Exports are internal prototype documents only.
+- A deterministic Chromium integration test used a synthetic WebM and controlled
+  inference outputs to exercise actual video decoding, gate tracking, a 54 km/h
+  estimate, plate confirmation, HTML/JSON downloads, navigation and evidence
+  retention. This checks workflow, not field accuracy.
+- Real browser inference checks: COCO-SSD detected a vehicle in an existing
+  supplied evidence frame; Tesseract recognized the clearly printed fictional
+  plate `ZZ99AA1234` at 80% reported confidence in a synthetic image. These are
+  isolated positive smoke checks, not a benchmark or proof of accuracy on roads.
+- Final regression: 25/25 Node tests passed, Vite production build passed, and
+  the deterministic Chromium workflow test passed after the OCR improvements.
