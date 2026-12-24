@@ -284,3 +284,22 @@ Export JSON or the printable HTML before refreshing/closing the tab; there is
 intentionally no persistent storage of identifiable footage or plate records
 on the public demo. OCR can also inspect a second vehicle frame, but a human
 must verify the registration from visible evidence.
+
+### Device camera and demo delivery
+- In the deployed browser workspace, select **Open camera** and allow video
+  permission. LaneLens requests the rear camera where available (no audio).
+  Record for 1–30 seconds and select **Stop & use recording**. The resulting
+  local clip is loaded into the same analysis workflow as an uploaded file.
+  Canceling, stopping, or leaving the camera releases its media tracks.
+  If camera access is unavailable, use the device's camera app and upload the clip.
+- Use **Number plate scan** for uncalibrated/handheld footage. This mode identifies
+  tracked vehicles and tries OCR on their best crop. It does not estimate
+  speed or generate a challan. Use **Speed + plate** only with a stationary camera
+  and independently measured gate separation. Review and verify the plate before
+  creating a prototype challan from an actual overspeed candidate.
+- In **Challans**, simulate delivery to the local demo inbox, share a clearly
+  marked demo copy through the device share menu (or copy to clipboard), or
+  open an email draft. The user chooses the consenting recipient. No owner
+  contact lookup, unattended external messages, government submission or actual
+  delivery confirmation is attempted. Local records are discarded when the tab
+  is refreshed or closed. Export evidence if needed.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {intersectionFraction,validateGates,createSpeedTracker,findPlate,createPrototypeChallan} from '../../src/lib/browserSpeed.js';
+import {intersectionFraction,validateGates,createSpeedTracker,createPlateTracker,findPlate,createPrototypeChallan} from '../../src/lib/browserSpeed.js';
 const gates=[{x:.1,y:.3},{x:.9,y:.3},{x:.1,y:.7},{x:.9,y:.7}];
 test('interpolated crossing uses a finite gate segment',()=>{
  assert.ok(Math.abs(intersectionFraction({x:.5,y:.2},{x:.5,y:.4},gates.slice(0,2))-.5)<1e-8);
@@ -48,4 +48,16 @@ test('invalid coordinates and gate reversal cannot produce a measurement',()=>{
 test('non-finite measurement cannot create a prototype record',()=>{
  const event=measure(40)[0];
  for(const field of ['speed','limit','at','lower'])assert.throws(()=>createPrototypeChallan({...event,[field]:NaN},'ZZ99AA1234',true));
+});
+
+test('plate-only tracking has real track IDs but never creates a speed or overspeed event',()=>{
+ const tracker=createPlateTracker(.2);
+ const tracks=new Set();
+ for(let i=0;i<10;i++){
+  const out=tracker.update([{class:'car',score:.9,bbox:[.43,.1+i*.025,.14,.18]},{class:'person',score:.99,bbox:[.1,.1,.1,.2]}],i*.2);
+  out.tracks.forEach(track=>tracks.add(track.id));
+  assert.deepEqual(out.events,[]);
+ }
+ assert.equal(tracks.size,1);
+ assert.throws(()=>createPrototypeChallan({vehicle:'car',overspeed:false},'ZZ99AA1234',true));
 });

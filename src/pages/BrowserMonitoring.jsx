@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState} from 'react';
-import {Activity, ArrowRight, CarFront, CheckCircle2, ChevronRight, CircleGauge, Clock, Download, FileText, Film, Focus, Gauge, MapPin, RotateCcw, ScanLine, ShieldCheck, UploadCloud, X} from 'lucide-react';
-import {createSpeedTracker,validateGates,platePattern,normalizePlate,createPrototypeChallan} from '../lib/browserSpeed.js';
+import {Activity, ArrowRight, CarFront, Camera, CheckCircle2, ChevronRight, CircleGauge, Clock, Download, FileText, Film, Focus, Gauge, Inbox, MapPin, RotateCcw, ScanLine, ShieldCheck, Share2, UploadCloud, X} from 'lucide-react';
+import {createSpeedTracker,createPlateTracker,validateGates,platePattern,normalizePlate,createPrototypeChallan} from '../lib/browserSpeed.js';
 import {loadDetector,recognizeVehiclePlate,vehicleCrop,terminateOcr} from '../lib/browserVision.js';
+import DeviceCamera from '../components/DeviceCamera.jsx';
 import './BrowserMonitoring.css';
 
 const fmt=n=>Number.isFinite(n)?n.toFixed(1):'—';
@@ -47,6 +48,7 @@ function downloadPrintRecord(challan){
   const html='<!doctype html><html lang="en"><meta charset="utf-8"><title>'+esc(challan.reference)+'</title><style>body{font-family:Arial,sans-serif;margin:36px;color:#17233b}h1{margin:0 0 8px}aside{background:#fff1d5;border:1px solid #d9a530;padding:12px;margin:20px 0;font-weight:bold}table{border-collapse:collapse;width:100%;margin:18px 0}td{border-bottom:1px solid #ddd;padding:10px}td:first-child{font-weight:bold;width:40%}small{color:#66738c}@media print{body{margin:12mm}}</style><body><h1>LaneLens · Prototype challan</h1><aside>INTERNAL DEMONSTRATION ONLY — NOT AN OFFICIAL NOTICE</aside><table>'+rows.map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+esc(v)+'</td></tr>').join('')+'</table><h2>Vehicle evidence</h2>'+image+'<p><small>Estimated speed from user-calibrated video gates. No legal fine, owner lookup, or government submission. Independently validate measurement accuracy and authorization before actual enforcement.</small></p></body></html>';
   const url=URL.createObjectURL(new Blob([html],{type:'text/html'}));const a=document.createElement('a');a.href=url;a.download=challan.reference+'.html';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 }
+function demoMessage(c){return ['LaneLens · PROTOTYPE CHALLAN — NOT AN OFFICIAL NOTICE','Reference: '+c.reference,'Vehicle registration: '+c.registration,'Estimated speed: '+c.speedKmh+' km/h','Configured limit: '+c.limitKmh+' km/h','This is an internal demonstration, not a legal fine or government notice.'].join('\n');}
 function downloadFile(challan){
   const content={...challan,notice:'Internal testing only. No fine or government submission. Video timestamp is relative to the uploaded clip.'};
   const url=URL.createObjectURL(new Blob([JSON.stringify(content,null,2)],{type:'application/json'}));
@@ -55,21 +57,26 @@ function downloadFile(challan){
 
 export default function BrowserMonitoring(){
   const fileRef=useRef(null),videoRef=useRef(null),canvasRef=useRef(null),abort=useRef(false),urlRef=useRef(null),busyRef=useRef(false);
+  const [cameraOpen,setCameraOpen]=useState(false),[analysisMode,setAnalysisMode]=useState('speed'),[shareStatus,setShareStatus]=useState(''),[demoInbox,setDemoInbox]=useState([]);
   const [file,setFile]=useState(null),[duration,setDuration]=useState(0),[position,setPosition]=useState(0),[startAt,setStartAt]=useState(0),[runId,setRunId]=useState(null),[points,setPoints]=useState([]),[distance,setDistance]=useState('20'),[limit,setLimit]=useState('50'),[ack,setAck]=useState(false);
   const [phase,setPhase]=useState('idle'),[progress,setProgress]=useState(0),[error,setError]=useState(''),[events,setEvents]=useState([]),[challans,setChallans]=useState([]),[selected,setSelected]=useState(null),[plate,setPlate]=useState(''),[confirmed,setConfirmed]=useState(false),[view,setView]=useState('monitor'),[detected,setDetected]=useState(0),[rendering,setRendering]=useState(false);
   const active=phase==='loading'||phase==='analyzing'||phase==='ocr'||phase==='stopping';
+  const plateOnly=analysisMode==='plate';
   const violations=events.filter(e=>e.overspeed);
+  const measured=events.filter(e=>Number.isFinite(e.speed));
   const current=events.find(e=>e.trackId===selected);
   const alreadyRecorded=!!current&&challans.some(c=>c.runId===runId&&c.trackId===current.trackId);
   const clipEnd=Math.min(duration,startAt+maxSeconds);
-  const ready=!!file&&duration>0&&clipEnd-startAt>=.8&&validateGates(points)&&Number(distance)>=2&&Number(distance)<=150&&Number(limit)>=5&&Number(limit)<=200&&ack&&!active&&!rendering;
+  const ready=!!file&&duration>0&&clipEnd-startAt>=.8&&(plateOnly||(validateGates(points)&&Number(distance)>=2&&Number(distance)<=150&&Number(limit)>=5&&Number(limit)<=200&&ack))&&!active&&!rendering&&!cameraOpen;
   useEffect(()=>()=>{abort.current=true;if(urlRef.current)URL.revokeObjectURL(urlRef.current);void terminateOcr();},[]);
-  useEffect(()=>{if(!active)drawFrame(canvasRef.current,videoRef.current,points);},[points]);
+  useEffect(()=>{if(!active)drawFrame(canvasRef.current,videoRef.current,plateOnly?[]:points);},[points,plateOnly]);
   useEffect(()=>{setPlate(current?.plate||'');setConfirmed(false);},[selected]);
 
   function resetMeasurements(){setEvents([]);setSelected(null);setDetected(0);setProgress(0);setPhase('idle');setRunId(null);}
+  function selectAnalysis(mode){if(mode===analysisMode)return;resetMeasurements();setAnalysisMode(mode);setAck(false);}
   function chooseFile(next){
     if(!next||busyRef.current||rendering)return;
+    setCameraOpen(false);
     if(!/\.(mp4|webm|mov|m4v)$/i.test(next.name)&&!next.type.startsWith('video/')){setError('Select an MP4, WebM, MOV or M4V video.');return;}
     if(next.size>500*1024*1024){setError('Choose a video smaller than 500 MB.');return;}
     if(urlRef.current)URL.revokeObjectURL(urlRef.current);
@@ -80,15 +87,15 @@ export default function BrowserMonitoring(){
   function loaded(){
     const v=videoRef.current;
     if(!Number.isFinite(v.duration)||v.duration<=0){setError('This clip has no usable duration.');return;}
-    setDuration(v.duration);drawFrame(canvasRef.current,v,points);
+    setDuration(v.duration);drawFrame(canvasRef.current,v,plateOnly?[]:points);
   }
   async function scrub(at){
     if(active||rendering)return;
     setRendering(true);
-    try{await seek(videoRef.current,Number(at));setPosition(videoRef.current.currentTime);drawFrame(canvasRef.current,videoRef.current,points);}catch(e){setError(e.message);}finally{setRendering(false);}
+    try{await seek(videoRef.current,Number(at));setPosition(videoRef.current.currentTime);drawFrame(canvasRef.current,videoRef.current,plateOnly?[]:points);}catch(e){setError(e.message);}finally{setRendering(false);}
   }
   function addPoint(e){
-    if(!file||!duration||active||rendering||points.length>=4)return;
+    if(plateOnly||cameraOpen||!file||!duration||active||rendering||points.length>=4)return;
     const r=e.currentTarget.getBoundingClientRect();
     resetMeasurements();setPoints(p=>[...p,{x:clamp((e.clientX-r.left)/r.width,0,1),y:clamp((e.clientY-r.top)/r.height,0,1)}]);setAck(false);
   }
@@ -101,7 +108,7 @@ export default function BrowserMonitoring(){
       const model=await loadDetector();
       if(abort.current){setPhase('cancelled');return;}
       setPhase('analyzing');
-      const tracker=createSpeedTracker({points,distance:Number(distance),limit:Number(limit),interval:sampleInterval});
+      const tracker=plateOnly?createPlateTracker(sampleInterval):createSpeedTracker({points,distance:Number(distance),limit:Number(limit),interval:sampleInterval});
       const count=Math.max(1,Math.ceil((clipEnd-startAt)/sampleInterval));
       for(let i=0;i<count;i++){
         if(abort.current)break;
@@ -114,29 +121,36 @@ export default function BrowserMonitoring(){
         const out=tracker.update(normalized,v.currentTime);
         for(const tr of out.tracks){
           ids.add(tr.id);
-          if(!tr.first||tr.finished||tr.ambiguous)continue;
+          if(!plateOnly&&(!tr.first||tr.finished||tr.ambiguous))continue;
+          if(plateOnly&&(tr.samples<2||tr.ambiguous))continue;
           const area=tr.bbox[2]*tr.bbox[3],prev=candidateFrames.get(tr.id);
           if(candidateFrames.size<48||prev) {
-            if(!prev||area>prev.area*1.2)candidateFrames.set(tr.id,{area,canvas:vehicleCrop(v,tr.bbox)});
+            if(!prev||area>prev.area*1.2)candidateFrames.set(tr.id,{area,canvas:vehicleCrop(v,tr.bbox),at:v.currentTime,vehicle:tr.class});
           }
         }
         for(const event of out.events){
           const crop=vehicleCrop(v,event.bbox);
-          results.push({...event,calibration:{distanceMeters:Number(distance),points:points.map(p=>({...p})),sampleIntervalSeconds:sampleInterval,windowStartSeconds:startAt,windowEndSeconds:clipEnd},image:crop.toDataURL('image/jpeg',.87),plate:'',ocrStatus:event.overspeed?'Waiting for OCR':'Not required'});
-          if(event.overspeed&&crops.size<12)crops.set(event.trackId,[crop,candidateFrames.get(event.trackId)?.canvas].filter(Boolean));
+          results.push({...event,calibration:{distanceMeters:Number(distance),points:points.map(p=>({...p})),sampleIntervalSeconds:sampleInterval,windowStartSeconds:startAt,windowEndSeconds:clipEnd},image:crop.toDataURL('image/jpeg',.87),plate:'',ocrStatus:'Waiting for OCR'});
+          if(crops.size<48)crops.set(event.trackId,[crop,candidateFrames.get(event.trackId)?.canvas].filter(Boolean));
           candidateFrames.delete(event.trackId);
         }
-        drawFrame(canvas,v,points,out.tracks);setPosition(v.currentTime);setProgress(Math.round((i+1)/count*80));setDetected(ids.size);
+        drawFrame(canvas,v,plateOnly?[]:points,out.tracks);setPosition(v.currentTime);setProgress(Math.round((i+1)/count*80));setDetected(ids.size);
         if(out.events.length)setEvents([...results]);
         // Yield to render progress, even when the detector uses a fast backend.
         if(i%2===0)await new Promise(resolve=>setTimeout(resolve,0));
       }
       if(abort.current){setPhase('cancelled');setEvents([]);return;}
-      const candidates=results.filter(e=>e.overspeed);
+      if(plateOnly){
+        for(const [trackId,entry] of [...candidateFrames.entries()].sort((a,b)=>b[1].area-a[1].area).slice(0,12)){
+          results.push({trackId,vehicle:entry.vehicle,at:entry.at,speed:null,lower:null,limit:null,overspeed:false,image:entry.canvas.toDataURL('image/jpeg',.87),plate:'',ocrStatus:'Waiting for OCR'});
+          crops.set(trackId,[entry.canvas]);
+        }
+      }
+      const candidates=[...results].sort((a,b)=>Number(b.overspeed)-Number(a.overspeed));
       if(candidates.length)setPhase('ocr');
       for(let i=0;i<candidates.length;i++){
         const event=candidates[i];if(abort.current)break;
-        if(i>=12){event.ocrStatus='Review required — OCR cap reached';continue;}
+        if(i>=12||!crops.has(event.trackId)){event.ocrStatus='OCR cap reached — inspect evidence';continue;}
         try{
           let recognized={plate:'',confidence:0};
           for(const image of crops.get(event.trackId)||[]){
@@ -151,46 +165,74 @@ export default function BrowserMonitoring(){
         setEvents([...results]);setProgress(Math.round(80+20*(i+1)/candidates.length));
       }
       if(abort.current){setPhase('cancelled');setEvents([]);return;}
-      setEvents([...results]);setProgress(100);setPhase('complete');if(candidates.length)setSelected(candidates[0].trackId);
+      setEvents([...results]);setProgress(100);setPhase('complete');if(candidates.length)setSelected(candidates.find(e=>e.overspeed)?.trackId??candidates.find(e=>e.plate)?.trackId??candidates[0].trackId);
     }catch(e){if(abort.current){setEvents([]);setPhase('cancelled');}else{setError(e.message||'Analysis failed. Please retry with a shorter clip and check internet access for the model.');setEvents([]);setPhase('error');}}
     finally{busyRef.current=false;}
   }
   function stop(){abort.current=true;setPhase('stopping');setEvents([]);setSelected(null);}
   function issue(){
-    if(!current||phase!=='complete'||alreadyRecorded)return;
+    if(plateOnly||!current?.overspeed||phase!=='complete'||alreadyRecorded)return;
     try{const challan=createPrototypeChallan(current,plate,confirmed);setChallans(c=>[...c,{...challan,runId,trackId:current.trackId,sourceVideo:file.name,calibration:{...current.calibration,travelTimeSeconds:Math.round(current.seconds*1000)/1000,direction:current.direction},evidence:{vehicleImage:current.image,ocrVehicleImage:current.ocrEvidence||null,plateCrop:current.crop||null}}]);setView('challans');}
     catch(e){setError(e.message);}
+  }
+  function simulateDelivery(c){
+    if(demoInbox.some(entry=>entry.reference===c.reference))return;
+    setDemoInbox(entries=>entries.some(entry=>entry.reference===c.reference)?entries:[...entries,{...c,simulatedAt:new Date().toISOString()}]);
+    setView('inbox');
+  }
+  async function shareChallan(c){
+    setShareStatus('');
+    const message=demoMessage(c);
+    try{
+      if(navigator.share){
+        await navigator.share({title:'LaneLens prototype challan',text:message});
+        setShareStatus('Share action completed. LaneLens cannot confirm delivery.');
+      }else if(navigator.clipboard?.writeText){
+        await navigator.clipboard.writeText(message);
+        setShareStatus('Demo challan copied. Paste it into your preferred messaging or email app.');
+      }else{
+        setShareStatus('Sharing unavailable in this browser. Download the challan document instead.');
+      }
+    }catch(e){if(e.name!=='AbortError')setShareStatus('Sharing unavailable. Download the challan document or use the email draft.');}
   }
   const status=phase==='loading'?'Loading CV model':phase==='analyzing'?'Detecting & tracking':phase==='ocr'?'Reading number plates':phase==='complete'?'Analysis complete':phase==='cancelled'?'Stopped':phase==='stopping'?'Stopping after current operation':phase==='error'?'Analysis failed':'Ready for calibration';
   return <div className="ll-browser">
     <header className="ll-header">
       <div className="ll-brand"><div className="ll-logo"><Focus size={27}/></div><div><strong>LaneLens</strong><span>Road intelligence</span></div></div>
-      <nav className="ll-nav"><button className={view==='monitor'?'nav-active':''} onClick={()=>setView('monitor')}><ScanLine size={17}/> Monitoring</button><button className={view==='challans'?'nav-active':''} disabled={active} onClick={()=>setView('challans')}><FileText size={17}/> Challans <span>{challans.length}</span></button></nav>
+      <nav className="ll-nav"><button className={view==='monitor'?'nav-active':''} onClick={()=>setView('monitor')}><ScanLine size={17}/> Monitoring</button><button className={view==='challans'?'nav-active':''} disabled={active||cameraOpen} onClick={()=>{setShareStatus('');setView('challans');}}><FileText size={17}/> Challans <span>{challans.length}</span></button><button className={view==='inbox'?'nav-active':''} disabled={active||cameraOpen} onClick={()=>setView('inbox')}><Inbox size={17}/> Demo inbox <span>{demoInbox.length}</span></button></nav>
       <div className="ll-privacy"><ShieldCheck size={16}/> Local video processing</div>
     </header>
     <main className="ll-main">
-      <div className="ll-heading"><div><div className="ll-kicker">TRAFFIC MONITORING / VIDEO ANALYTICS</div><h1>{view==='monitor'?'Vehicle speed monitoring':'Prototype challans'}</h1><p>{view==='monitor'?'Detect vehicles, measure calibrated speed, and review number-plate evidence.':'Review the internal records generated from measured violations.'}</p></div><div className="ll-mode"><span/> Browser CV mode</div></div>
+      <div className="ll-heading"><div><div className="ll-kicker">TRAFFIC MONITORING / VIDEO ANALYTICS</div><h1>{view==='monitor'?'Vehicle speed monitoring':view==='inbox'?'Simulated delivery inbox':'Prototype challans'}</h1><p>{view==='monitor'?'Detect vehicles, measure calibrated speed, and review number-plate evidence.':view==='inbox'?'Local simulation of recipient delivery; no external messages were sent.':'Review the internal records generated from measured violations.'}</p></div><div className="ll-mode"><span/> Browser CV mode</div></div>
       <div className="ll-metrics">
-        {[{icon:CarFront,name:'Vehicles tracked',value:detected},{icon:Gauge,name:'Speeds measured',value:events.length},{icon:Activity,name:'Overspeed candidates',value:violations.length},{icon:FileText,name:'Prototype challans',value:challans.length}].map(({icon:Icon,name,value})=><div className="ll-metric" key={name}><Icon size={21}/><div><span>{name}</span><strong>{value}</strong></div></div>)}
+        {[{icon:CarFront,name:'Vehicles tracked',value:detected},{icon:Gauge,name:'Speeds measured',value:measured.length},{icon:Activity,name:'Overspeed candidates',value:violations.length},{icon:FileText,name:'Prototype challans',value:challans.length}].map(({icon:Icon,name,value})=><div className="ll-metric" key={name}><Icon size={21}/><div><span>{name}</span><strong>{value}</strong></div></div>)}
       </div>
       {error&&<div className="ll-alert" role="alert">{error}<button aria-label="Dismiss error" onClick={()=>setError('')}><X size={16}/></button></div>}
       <div hidden={view!=='monitor'}>
       <div className="ll-workspace">
         <section className="ll-panel ll-video-panel">
-          <div className="ll-panel-head"><div><h2>Video workspace</h2><p>{file?file.name:'Upload a stationary road-camera recording'}</p></div><button className="ll-secondary" disabled={active||rendering} onClick={()=>fileRef.current.click()}><UploadCloud size={16}/>{file?'Replace':'Upload video'}</button></div>
+          <div className="ll-panel-head"><div><h2>Video workspace</h2><p>{file?file.name:'Capture a road video or select an existing recording'}</p></div><div className="ll-input-actions"><button className="ll-primary" disabled={active||rendering||cameraOpen} onClick={()=>setCameraOpen(true)}><Camera size={16}/> Open camera</button><button className="ll-secondary" disabled={active||rendering||cameraOpen} onClick={()=>fileRef.current.click()}><UploadCloud size={16}/>{file?'Replace video':'Upload video'}</button></div></div>
           <input type="file" hidden accept="video/*,.mp4,.webm,.mov,.m4v" ref={fileRef} onChange={e=>{chooseFile(e.target.files[0]);e.target.value='';}}/>
           <video ref={videoRef} className="ll-hidden-video" muted playsInline preload="metadata" onLoadedData={loaded} onError={()=>setError('This video cannot be decoded by your browser. Try MP4 (H.264) or WebM.')}/>
+          {cameraOpen&&<DeviceCamera onClose={()=>setCameraOpen(false)} onFile={chooseFile}/>}
+          <div hidden={cameraOpen}>
           <div className={'ll-canvas-wrap '+(!file?'ll-empty':'')} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();chooseFile(e.dataTransfer.files[0]);}}>
-            {!file&&<div className="ll-drop"><div className="ll-upload-icon"><Film size={36}/></div><h3>Drop a road video here</h3><p>MP4 or WebM recommended · Up to 30 seconds per analysis</p><button className="ll-primary" onClick={()=>fileRef.current.click()}>Select video <ArrowRight size={16}/></button><small>Your video stays on this device.</small></div>}
+            {!file&&<div className="ll-drop"><div className="ll-upload-icon"><Film size={36}/></div><h3>Record or upload a road video</h3><p>Device camera or MP4 / WebM · 30-second analysis windows</p><div className="ll-drop-actions"><button className="ll-primary" onClick={()=>setCameraOpen(true)}><Camera size={17}/> Record video</button><button className="ll-secondary" onClick={()=>fileRef.current.click()}><UploadCloud size={17}/> Select video</button></div><small>Your video stays on this device.</small></div>}
             <canvas ref={canvasRef} className={file?'ll-canvas':'ll-hidden-video'} onClick={addPoint} aria-label="Video preview and calibration canvas"/>
-            {file&&duration>0&&!active&&points.length<4&&<div className="ll-overlay-tip">Click {points.length%2===0?'start':'end'} point of gate {points.length<2?'A':'B'}</div>}
+            {file&&duration>0&&!active&&!plateOnly&&points.length<4&&<div className="ll-overlay-tip">Click {points.length%2===0?'start':'end'} point of gate {points.length<2?'A':'B'}</div>}
           </div>
           {duration>0&&<div className="ll-timeline"><Clock size={17}/><input aria-label="Video position" type="range" min={0} max={duration} step=".1" value={position} disabled={active||rendering} onChange={e=>scrub(e.target.value)}/><span>{stamp(position)} / {stamp(duration)}</span></div>}
           {duration>0&&<div className="ll-window"><label>Analysis start (seconds) <input aria-label="Analysis start (seconds)" type="number" min="0" max={Math.max(0,Math.floor((duration-.8)*10)/10)} step=".1" value={startAt} disabled={active||rendering} onChange={e=>{const value=Number(e.target.value);if(Number.isFinite(value)){resetMeasurements();setStartAt(clamp(value,0,Math.max(0,duration-.8)));}}}/></label><span>Analyze {stamp(startAt)}–{stamp(clipEnd)} · max 30s</span></div>}
           <div className="ll-progress"><div><span className={active?'ll-status active':'ll-status'}>{status}</span><span>{progress}%</span></div><div className="ll-bar"><div style={{width:progress+'%'}}/></div></div>
+          </div>
         </section>
         <aside className="ll-panel ll-calibration">
-          <div className="ll-panel-head"><div><h2>Speed calibration</h2><p>Define a real-world measurement zone.</p></div><CircleGauge size={24}/></div>
+          <div className="ll-panel-head"><div><h2>Analysis setup</h2><p>Choose the analysis appropriate for your video.</p></div><CircleGauge size={24}/></div>
+          <div className="ll-mode-picker" role="group" aria-label="Analysis mode">
+            <button className={plateOnly?'ll-mode-option':'ll-mode-option selected'} disabled={active||cameraOpen} onClick={()=>selectAnalysis('speed')}><Gauge size={19}/><span><strong>Speed + plate</strong><small>Stationary camera · prototype challan</small></span></button>
+            <button className={plateOnly?'ll-mode-option selected':'ll-mode-option'} disabled={active||cameraOpen} onClick={()=>selectAnalysis('plate')}><ScanLine size={19}/><span><strong>Number plate scan</strong><small>Handheld or uncalibrated clip · OCR only</small></span></button>
+          </div>
+          {plateOnly?<p className="ll-note ll-mode-note">Detect vehicles and read visible registrations without requiring gate calibration. No speed or challan is generated from this mode.</p>:<>
           <div className="ll-instructions"><span className="ll-step">1</span><div><strong>Mark two gates</strong><p>Click two endpoints across one lane for each gate. Vehicles must cross both gates.</p></div></div>
           <div className="ll-gates"><div><i className="ll-dot green"/><span>Gate A</span><b>{Math.min(points.length,2)}/2</b></div><div><i className="ll-dot amber"/><span>Gate B</span><b>{Math.max(0,points.length-2)}/2</b></div></div>
           <button className="ll-reset" disabled={active||!points.length} onClick={()=>{resetMeasurements();setPoints([]);setAck(false);}}><RotateCcw size={15}/> Clear gates</button>
@@ -199,24 +241,30 @@ export default function BrowserMonitoring(){
           <label>Gate separation <div className="ll-input"><input type="number" min={2} max={150} value={distance} disabled={active} onChange={e=>{resetMeasurements();setDistance(e.target.value);setAck(false);}}/><span>m</span></div></label>
           <label>Configured speed limit <div className="ll-input"><input type="number" min={5} max={200} value={limit} disabled={active} onChange={e=>{resetMeasurements();setLimit(e.target.value);}}/><span>km/h</span></div></label>
           <label className="ll-checkbox"><input type="checkbox" checked={ack} disabled={active} onChange={e=>{resetMeasurements();setAck(e.target.checked);}}/><span>I confirmed the camera is stationary and measured the gate separation.</span></label>
-          {active?<button className="ll-secondary ll-full" disabled={phase==='stopping'} onClick={stop}>Stop analysis</button>:<button className="ll-primary ll-full" disabled={!ready||busyRef.current} onClick={analyze}><ScanLine size={17}/> Analyze video <ArrowRight size={16}/></button>}
-          <p className="ll-note">Speed = distance ÷ travel time × 3.6. A candidate is flagged only when the sampling-based lower speed estimate exceeds the configured limit.</p>
+          </>}
+          {active?<button className="ll-secondary ll-full" disabled={phase==='stopping'} onClick={stop}>Stop analysis</button>:<button className="ll-primary ll-full" disabled={!ready||busyRef.current} onClick={analyze}><ScanLine size={17}/> {plateOnly?'Scan number plates':'Analyze video'} <ArrowRight size={16}/></button>}
+          {!plateOnly&&<p className="ll-note">Speed = distance ÷ travel time × 3.6. A candidate is flagged only when the sampling-based lower speed estimate exceeds the configured limit.</p>}
         </aside>
       </div>
       <section className="ll-panel ll-results">
-        <div className="ll-panel-head"><div><h2>Vehicle measurements</h2><p>Actual results from the selected clip. Select an overspeed candidate to inspect evidence.</p></div><span className="ll-count">{events.length} measurements</span></div>
-        {events.length===0?<div className="ll-results-empty"><ScanLine size={26}/><strong>{phase==='complete'?'No reliable gate crossings found':'No measurements yet'}</strong><span>{phase==='complete'?'Try a clearer stationary-camera video with vehicles crossing both gates, or adjust the gate placement.':'Calibrate and run analysis to see measured vehicles.'}</span></div>:<div className="ll-table-wrap"><table><thead><tr><th>Vehicle</th><th>Media time</th><th>Est. speed</th><th>Lower estimate</th><th>Plate / OCR</th><th>Status</th><th></th></tr></thead><tbody>{events.map(e=><tr key={e.trackId}><td><strong>#{e.trackId}</strong> <span className="ll-cap">{e.vehicle}</span></td><td>{fmt(e.at)} s</td><td><strong>{fmt(e.speed)}</strong> km/h</td><td>{fmt(e.lower)} km/h</td><td>{e.plate||'—'}<small>{e.ocrStatus}</small></td><td><span className={e.overspeed?'ll-pill warning':'ll-pill safe'}>{e.overspeed?'Overspeed':'Within / uncertain'}</span></td><td><button className="ll-link" disabled={!e.overspeed||phase!=='complete'} onClick={()=>setSelected(e.trackId)}>Review <ChevronRight size={15}/></button></td></tr>)}</tbody></table></div>}
+        <div className="ll-panel-head"><div><h2>{plateOnly?'Detected number plates':'Vehicle measurements'}</h2><p>{plateOnly?'Inspect recognized registrations and vehicle crops.':'Actual results from the selected clip. Select a candidate to inspect evidence.'}</p></div><span className="ll-count">{events.length} {plateOnly?'vehicles':'measurements'}</span></div>
+        {events.length===0?<div className="ll-results-empty"><ScanLine size={26}/><strong>{phase==='complete'?(plateOnly?'No stable vehicle tracks found':'No reliable gate crossings found'):(plateOnly?'No vehicles scanned yet':'No measurements yet')}</strong><span>{phase==='complete'?(plateOnly?'Try a closer, clearer video with visible plates.':'Try a clearer stationary-camera video with vehicles crossing both gates, or adjust the gate placement.'):(plateOnly?'Record or upload a video, then scan number plates.':'Calibrate and run analysis to see measured vehicles.')}</span></div>:<div className="ll-table-wrap"><table><thead><tr><th>Vehicle</th><th>Media time</th><th>Est. speed</th><th>Lower estimate</th><th>Plate / OCR</th><th>Status</th><th></th></tr></thead><tbody>{events.map(e=><tr key={e.trackId}><td><strong>#{e.trackId}</strong> <span className="ll-cap">{e.vehicle}</span></td><td>{fmt(e.at)} s</td><td><strong>{fmt(e.speed)}</strong>{Number.isFinite(e.speed)?' km/h':''}</td><td>{fmt(e.lower)}{Number.isFinite(e.lower)?' km/h':''}</td><td>{e.plate||'—'}<small>{e.ocrStatus}</small></td><td><span className={e.overspeed?'ll-pill warning':'ll-pill safe'}>{plateOnly?'OCR only':e.overspeed?'Overspeed':'Within / uncertain'}</span></td><td><button className="ll-link" disabled={phase!=='complete'} onClick={()=>setSelected(e.trackId)}>Review <ChevronRight size={15}/></button></td></tr>)}</tbody></table></div>}
       </section>
       {current&&phase==='complete'&&<section className="ll-panel ll-review">
-        <div className="ll-panel-head"><div><h2>Candidate #{current.trackId} · Evidence review</h2><p>Visually verify the plate before generating a prototype challan.</p></div><button className="ll-secondary" onClick={()=>setSelected(null)}><X size={16}/> Close</button></div>
+        <div className="ll-panel-head"><div><h2>Candidate #{current.trackId} · Evidence review</h2><p>{current.overspeed?'Visually verify the plate before generating a prototype challan.':'Review the candidate registration against the actual image.'}</p></div><button className="ll-secondary" onClick={()=>setSelected(null)}><X size={16}/> Close</button></div>
         <div className="ll-review-grid"><div className="ll-evidence"><img src={current.image} alt="Detected vehicle crop from the uploaded video"/>{current.ocrEvidence&&current.ocrEvidence!==current.image&&<img src={current.ocrEvidence} alt="Alternate vehicle evidence used for OCR"/>}{current.crop&&<img src={current.crop} alt="OCR plate candidate"/>}</div>
-        <div><div className="ll-speed-summary"><strong>{fmt(current.speed)} <small>km/h</small></strong><span>Configured limit {current.limit} km/h · lower estimate {fmt(current.lower)} km/h</span></div><p>{current.plate?`OCR candidate: ${current.plate} (${Math.round(current.confidence||0)}% OCR confidence)`:'No readable plate was returned. Enter a registration only if it is clearly visible in the evidence.'}</p>
+        <div>{!plateOnly&&<div className="ll-speed-summary"><strong>{fmt(current.speed)} <small>km/h</small></strong><span>Configured limit {current.limit} km/h · lower estimate {fmt(current.lower)} km/h</span></div>}<p>{current.plate?`OCR candidate: ${current.plate} (${Math.round(current.confidence||0)}% OCR confidence)`:'No readable plate was returned. Enter a registration only if it is clearly visible in the evidence.'}</p>
+        {current.overspeed&&!plateOnly&&<>
         <label>Vehicle registration<div className="ll-input"><input value={plate} onChange={e=>{setPlate(normalizePlate(e.target.value));setConfirmed(false);}} placeholder="e.g. TS09AB1234"/></div></label>
         <label className="ll-checkbox"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/><span>I visually verified this registration against the actual vehicle crop.</span></label>
         <button className="ll-primary ll-full" disabled={!confirmed||!platePattern.test(plate)||alreadyRecorded} onClick={issue}><FileText size={17}/>{alreadyRecorded?'Prototype challan recorded':'Generate prototype challan'}</button>
-        <p className="ll-note">Internal prototype record only; no official notice, fine collection, owner lookup, or government submission.</p></div></div>
+        <p className="ll-note">Internal prototype record only; no official notice, fine collection, owner lookup, or government submission.</p></>}{!current.overspeed&&<p className="ll-note">No overspeed violation was established. A challan cannot be generated.</p>}</div></div>
       </section>}
-      </div>{view==='challans'&&<section className="ll-panel ll-results"><div className="ll-panel-head"><div><h2>Generated records</h2><p>Records and evidence are retained across clips in this tab until it is closed or refreshed. Export before leaving. These are not legally issued challans.</p></div><button className="ll-secondary" onClick={()=>setView('monitor')}><ScanLine size={16}/> Back to monitoring</button></div>{!challans.length?<div className="ll-results-empty"><FileText size={28}/><strong>No prototype challans generated</strong><span>Analyze a video, review an overspeed candidate and verify its registration.</span></div>:<div className="ll-table-wrap"><table><thead><tr><th>Reference</th><th>Registration</th><th>Speed</th><th>Limit</th><th>Record type</th><th/></tr></thead><tbody>{challans.map(c=><tr key={c.reference}><td><strong>{c.reference}</strong></td><td>{c.registration}</td><td>{fmt(c.speedKmh)} km/h</td><td>{c.limitKmh} km/h</td><td><span className="ll-pill warning">Prototype</span></td><td><button className="ll-secondary" onClick={()=>downloadFile(c)}><Download size={16}/> Export evidence</button> <button className="ll-secondary" onClick={()=>downloadPrintRecord(c)}><FileText size={16}/> Challan document</button></td></tr>)}</tbody></table></div>}</section>}
+      </div>{view==='challans'&&<section className="ll-panel ll-results"><div className="ll-panel-head"><div><h2>Generated records</h2><p>Records and evidence stay in this tab until closed or refreshed. Share demo copies only with consenting recipients; there is no vehicle-owner lookup.</p></div><button className="ll-secondary" onClick={()=>setView('monitor')}><ScanLine size={16}/> Back to monitoring</button></div>{shareStatus&&<div className="ll-share-feedback" role="status">{shareStatus}</div>}{!challans.length?<div className="ll-results-empty"><FileText size={28}/><strong>No prototype challans generated</strong><span>Analyze a video, review an overspeed candidate and verify its registration.</span></div>:<div className="ll-table-wrap"><table><thead><tr><th>Reference</th><th>Registration</th><th>Speed</th><th>Limit</th><th>Record type</th><th/></tr></thead><tbody>{challans.map(c=><tr key={c.reference}><td><strong>{c.reference}</strong></td><td>{c.registration}</td><td>{fmt(c.speedKmh)} km/h</td><td>{c.limitKmh} km/h</td><td><span className="ll-pill warning">Prototype</span></td><td><button className="ll-secondary" onClick={()=>downloadFile(c)}><Download size={16}/> Export evidence</button> <button className="ll-secondary" onClick={()=>downloadPrintRecord(c)}><FileText size={16}/> Challan document</button> <button className="ll-secondary" disabled={demoInbox.some(e=>e.reference===c.reference)} onClick={()=>simulateDelivery(c)}><Inbox size={16}/> {demoInbox.some(e=>e.reference===c.reference)?'Simulated':'Simulate delivery'}</button> <button className="ll-primary" onClick={()=>shareChallan(c)}><Share2 size={16}/> Share demo copy</button> <a className="ll-email" href={'mailto:?subject='+encodeURIComponent('LaneLens demo '+c.reference)+'&body='+encodeURIComponent(demoMessage(c))}>Email draft</a></td></tr>)}</tbody></table></div>}</section>}
+      {view==='inbox'&&<section className="ll-panel ll-results">
+        <div className="ll-panel-head"><div><h2>Demo recipient inbox</h2><p>Simulated delivery only. This is an in-browser demonstration, not the vehicle owner's inbox.</p></div><button className="ll-secondary" onClick={()=>setView('challans')}><FileText size={16}/> Back to challans</button></div>
+        {demoInbox.length===0?<div className="ll-results-empty"><Inbox size={28}/><strong>No simulated deliveries</strong><span>Generate a prototype challan and select Simulate delivery.</span></div>:<div className="ll-table-wrap"><table><thead><tr><th>Reference</th><th>Registration</th><th>Speed</th><th>Limit</th><th>Delivery status</th><th/></tr></thead><tbody>{demoInbox.map(c=><tr key={c.reference}><td><strong>{c.reference}</strong></td><td>{c.registration}</td><td>{fmt(c.speedKmh)} km/h</td><td>{c.limitKmh} km/h</td><td><span className="ll-pill safe">Simulated in this browser</span><small>{new Date(c.simulatedAt).toLocaleString()}</small></td><td><button className="ll-secondary" onClick={()=>downloadPrintRecord(c)}><FileText size={16}/> View demo document</button></td></tr>)}</tbody></table></div>}
+      </section>}
       <footer className="ll-footer"><ShieldCheck size={16}/> Prototype for internal review. Camera geometry, timing, OCR and actual enforcement requirements must be independently validated. Model files download on first use; footage and recognition stay in this browser session.</footer>
     </main>
   </div>;

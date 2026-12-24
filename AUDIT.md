@@ -73,3 +73,17 @@ The browser runtime requires real-video and physical accuracy acceptance testing
   isolated positive smoke checks, not a benchmark or proof of accuracy on roads.
 - Final regression: 25/25 Node tests passed, Vite production build passed, and
   the deterministic Chromium workflow test passed after the OCR improvements.
+
+### Camera and demo delivery extension
+- Implemented permission-based camera preview and actual MediaRecorder capture,
+  audio disabled, auto-stop at 30 seconds, track cleanup and WebM duration repair.
+- Added separate OCR-only mode for moving or uncalibrated cameras; no speed
+  measurement or challan is available in that mode. Speed mode still requires
+  explicit physical gate calibration and human plate confirmation.
+- Added in-browser simulated inbox, Web Share/clipboard and email draft for
+  prototype copies. No real owner lookup or delivery is claimed.
+- Chromium exercised actual getUserMedia/MediaRecorder with a browser fake camera,
+  producing a seekable 3.13-second recording. The deterministic smoke test
+  stubbed detector/OCR outputs, then tested the plate scan, calibrated speed,
+  confirmation, share payload and JSON export. Physical-camera compatibility,
+  field OCR/speed accuracy and OS share targets still need actual-device tests.
