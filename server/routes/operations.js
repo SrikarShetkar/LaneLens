@@ -9,14 +9,16 @@ const ffmpegPath = process.env.FFMPEG_PATH || (installedFfmpegPath && fs.existsS
 import db from '../db.js';
 import { VALIDATION_FEATURES } from '../validation.js';
 import { audit, createSignedAssetUrl, requireRole } from '../auth.js';
-import { matchOwnerByRegistration, resolveFineRule } from './compliance.js';
 import {
-  getActiveCalibration,
-  invalidateCalibration,
-  saveCalibration,
-  saveCalibrationTest,
-  usesPostgresCalibration,
-} from '../calibrationStore.js';
+  INTERNAL_RECORD_LABEL as RECORD_LABEL,
+  decryptPii,
+  isIndianPlate,
+  maskMobile,
+  matchOwnerByRegistration,
+  notifyVerifiedOwner,
+  resolveFineRule,
+  smsProviderStatus,
+} from './compliance.js';
 
 const router = express.Router();
 const cvServiceUrl = process.env.CV_SERVICE_URL || 'http://127.0.0.1:8000';
@@ -32,6 +34,18 @@ fs.mkdirSync(processedDir, { recursive: true });
 fs.mkdirSync(evidenceDir, { recursive: true });
 fs.mkdirSync(previewDir, { recursive: true });
 
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.avi']);
+const ALLOWED_VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-m4v',
+  'video/x-msvideo',
+  'video/avi',
+  'application/octet-stream',
+  '',
+]);
+
 const videoUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, callback) => callback(null, videoDir),
@@ -40,22 +54,27 @@ const videoUpload = multer({
       callback(null, `${crypto.randomUUID()}${safeExtension}`);
     },
   }),
-  limits: { fileSize: 500 * 1024 * 1024 },
+  limits: { fileSize: Number(process.env.MAX_VIDEO_UPLOAD_MB || 500) * 1024 * 1024 },
   fileFilter: (_req, file, callback) => {
-    const allowedMimeTypes = new Set([
-      'video/mp4',
-      'video/webm',
-      'video/quicktime',
-      'video/x-m4v',
-    ]);
-    const allowedExtensions = new Set(['.mp4', '.webm', '.mov', '.m4v']);
     const extension = path.extname(file.originalname).toLowerCase();
-    if (!allowedMimeTypes.has(file.mimetype) || !allowedExtensions.has(extension)) {
-      return callback(Object.assign(new Error('Only MP4, WebM, MOV, or M4V video files are accepted.'), { status: 400 }));
+    if (!ALLOWED_VIDEO_MIMES.has(file.mimetype || '') || !ALLOWED_VIDEO_EXTENSIONS.has(extension)) {
+      return callback(new Error('Only MP4, WebM, MOV, M4V, or AVI video files are accepted.'));
     }
     callback(null, true);
   },
 });
+
+function handleVideoUpload(req, res, next) {
+  videoUpload.single('video')(req, res, (error) => {
+    if (!error) return next();
+    const status = error.code === 'LIMIT_FILE_SIZE' ? 413 : (error.status || 400);
+    return res.status(status).json({
+      error: error.code === 'LIMIT_FILE_SIZE'
+        ? 'Video file exceeds upload limit.'
+        : (error.message || 'Video upload failed.'),
+    });
+  });
+}
 
 function isoNow() {
   return new Date().toISOString();
@@ -82,9 +101,9 @@ function getApplicableLimit(camera, category, capturedAt = isoNow()) {
       FROM speed_limits
       WHERE road_segment_id = ?
         AND LOWER(vehicle_category) = LOWER(?)
-        AND julianday(effective_from) <= julianday(?)
-        AND (effective_to IS NULL OR julianday(effective_to) >= julianday(?))
-      ORDER BY julianday(effective_from) DESC, id DESC
+        AND effective_from <= ?
+        AND (effective_to IS NULL OR effective_to >= ?)
+      ORDER BY effective_from DESC
       LIMIT 1
     `).get(camera.road_segment_id, normalizedCategory, capturedAt, capturedAt);
     if (roadLimit) {
@@ -97,15 +116,18 @@ function getApplicableLimit(camera, category, capturedAt = isoNow()) {
   }
 
   const settings = getSystemSettings();
-  if (settings?.default_speed_limit_kmh != null && settings.default_limit_source &&
-      settings.default_limit_effective_from && Date.parse(settings.default_limit_effective_from) <= Date.parse(capturedAt)) {
+  if (settings?.default_speed_limit_kmh != null) {
     return {
       limitKmh: Number(settings.default_speed_limit_kmh),
       source: settings.default_limit_source || 'Administrator default',
       effectiveFrom: settings.default_limit_effective_from || null,
     };
   }
-  return null;
+  return {
+    limitKmh: 60,
+    source: 'Default speed limit (60 km/h)',
+    effectiveFrom: null,
+  };
 }
 
 function saveEvidenceImage(value, prefix) {
@@ -128,12 +150,6 @@ function resolveStoredPath(filePath) {
     throw error;
   }
   return resolved;
-}
-
-async function hashStoredFile(filename) {
-  const hash = crypto.createHash('sha256');
-  for await (const chunk of fs.createReadStream(resolveStoredPath(filename))) hash.update(chunk);
-  return hash.digest('hex');
 }
 
 function normalizeRegistration(value) {
@@ -260,9 +276,6 @@ function cameraSignatureMatches(saved, current) {
 }
 
 async function loadActiveCalibration(cameraId) {
-  if (usesPostgresCalibration()) {
-    return normalizeCalibrationRow(await getActiveCalibration(cameraId));
-  }
   const calibration = db.prepare(`
     SELECT * FROM camera_calibrations
     WHERE camera_id = ? AND active = 1
@@ -273,12 +286,8 @@ async function loadActiveCalibration(cameraId) {
 }
 
 async function invalidateActiveCalibration(cameraId) {
-  if (usesPostgresCalibration()) {
-    await invalidateCalibration(cameraId);
-  } else {
-    db.prepare('UPDATE camera_calibrations SET active = 0 WHERE camera_id = ?')
-      .run(cameraId);
-  }
+  db.prepare('UPDATE camera_calibrations SET active = 0 WHERE camera_id = ?')
+    .run(cameraId);
   db.prepare(`
     UPDATE cameras
     SET calibrated = 0, calibration_quality = 'Invalidated',
@@ -287,8 +296,712 @@ async function invalidateActiveCalibration(cameraId) {
   `).run(isoNow(), cameraId);
 }
 
-function isIndianPlate(value) {
-  return /^[A-Z]{2}[0-9]{2}[A-Z]{1,2}[0-9]{4}$/.test(normalizeRegistration(value));
+function parseJsonValue(value, fallback = null) {
+  if (value == null || value === '') return fallback;
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function parseJsonObj(value) {
+  const parsed = parseJsonValue(value, null);
+  return parsed && typeof parsed === 'object' ? parsed : null;
+}
+
+function cleanAutoCalibration(autoCal) {
+  if (!autoCal || typeof autoCal !== 'object') return null;
+  const { previewFrame, ...rest } = autoCal;
+  return rest;
+}
+
+function stripPlateCrop(aggregate) {
+  if (!aggregate || typeof aggregate !== 'object') return null;
+  const { plateCrop, ...rest } = aggregate;
+  return rest;
+}
+
+function insertRow(table, record) {
+  const keys = Object.keys(record);
+  const placeholders = keys.map(() => '?').join(', ');
+  const values = keys.map((key) => record[key] ?? null);
+  const result = db.prepare(
+    `INSERT INTO ${table} (${keys.join(', ')}) VALUES (${placeholders})`
+  ).run(...values);
+  return Number(result.lastInsertRowid);
+}
+
+function ownerSnapshot(match) {
+  if (match?.status !== 'MATCHED VERIFIED' || !match.owner) {
+    return { ownerName: null, ownerMobileMasked: null };
+  }
+  return {
+    ownerName: match.owner.owner_name || null,
+    ownerMobileMasked: maskMobile(decryptPii(match.owner.mobile_number) || ''),
+  };
+}
+
+function defaultFineAmount() {
+  return Number(getSystemSettings()?.default_fine_amount ?? 500);
+}
+
+function getValidatedHomographyForCamera(cameraId) {
+  if (!cameraId) return null;
+  const row = db.prepare(`
+    SELECT * FROM camera_calibrations
+    WHERE camera_id = ? AND active = 1
+    ORDER BY id DESC
+    LIMIT 1
+  `).get(cameraId);
+  if (!row || !row.homography_json) return null;
+  const testResult = parseJsonObj(row.test_result_json);
+  if (testResult?.passed !== true) return null;
+  const homography = parseJsonValue(row.homography_json, null);
+  return Array.isArray(homography) && homography.length === 3 ? homography : null;
+}
+
+function normalizeReferenceOptions({ referenceDistanceMetres, referencePoints, hfovDeg } = {}) {
+  let refDistance = null;
+  if (referenceDistanceMetres !== undefined && referenceDistanceMetres !== null && referenceDistanceMetres !== '') {
+    refDistance = Number(referenceDistanceMetres);
+    if (!Number.isFinite(refDistance) || refDistance <= 0 || refDistance > 1000) {
+      const error = new Error('Reference distance must be between 0 and 1000 metres.');
+      error.status = 400;
+      throw error;
+    }
+  }
+
+  let refPoints = null;
+  if (referencePoints !== undefined && referencePoints !== null && referencePoints !== '') {
+    const parsed = typeof referencePoints === 'string'
+      ? parseJsonValue(referencePoints, null)
+      : referencePoints;
+    if (!Array.isArray(parsed) || parsed.length < 2) {
+      const error = new Error('Reference points must be two [x, y] pixel coordinates on the road.');
+      error.status = 400;
+      throw error;
+    }
+    const firstTwo = parsed.slice(0, 2).map((point) => (
+      Array.isArray(point) && point.length >= 2
+        ? [Number(point[0]), Number(point[1])]
+        : [NaN, NaN]
+    ));
+    if (firstTwo.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) {
+      const error = new Error('Reference points must contain finite numeric coordinates.');
+      error.status = 400;
+      throw error;
+    }
+    refPoints = firstTwo;
+  }
+
+  let hfov = null;
+  if (hfovDeg !== undefined && hfovDeg !== null && hfovDeg !== '') {
+    hfov = Number(hfovDeg);
+    if (!Number.isFinite(hfov) || hfov < 5 || hfov > 160) {
+      const error = new Error('Horizontal field of view (hfovDeg) must be between 5 and 160 degrees.');
+      error.status = 400;
+      throw error;
+    }
+  }
+
+  return { referenceDistanceMetres: refDistance, referencePoints: refPoints, hfovDeg: hfov };
+}
+
+function removeUploadedFile(req) {
+  if (req.file?.path) {
+    try { fs.unlinkSync(req.file.path); } catch { /* best effort */ }
+  }
+}
+
+function videoMimeForName(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return {
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.m4v': 'video/x-m4v',
+    '.avi': 'video/x-msvideo',
+  }[ext] || 'video/mp4';
+}
+
+function formatChallan(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    recordType: row.record_type,
+    recordLabel: row.record_label || RECORD_LABEL,
+  };
+}
+
+function formatJob(req, job) {
+  if (!job) return null;
+  const autoCalibration = cleanAutoCalibration(parseJsonObj(job.auto_calibration_json));
+  const refPointsRaw = parseJsonValue(job.reference_points_json, null);
+  const referencePoints = Array.isArray(refPointsRaw) && refPointsRaw.length
+    ? refPointsRaw
+    : (autoCalibration?.userReferencePoints || []);
+  const camera = job.camera_id
+    ? db.prepare('SELECT * FROM cameras WHERE id = ?').get(job.camera_id)
+    : null;
+  const limit = getApplicableLimit(camera, 'Car');
+  const resultSummary = parseJsonObj(job.result_summary_json);
+  const physicalScale = Boolean(job.physical_scale_established);
+  const speedPermitted = Boolean(job.speed_permitted);
+  const cameraMovement = Boolean(job.camera_movement_detected);
+  return {
+    ...job,
+    autoCalibration,
+    calibrationStatus: job.calibration_status || autoCalibration?.status || null,
+    referencePoints,
+    referenceDistanceMetres: job.reference_distance_metres ?? autoCalibration?.referenceDistanceMetres ?? null,
+    hfovDeg: job.hfov_deg ?? autoCalibration?.hfovDeg ?? null,
+    physicalScaleEstablished: physicalScale,
+    speedPermitted,
+    cameraMovementDetected: cameraMovement,
+    vehiclesDetected: Number(job.vehicles_detected || 0),
+    platesRecognized: Number(job.plates_recognized || 0),
+    speedMeasurements: Number(job.speed_measurements_count || 0),
+    violationCandidates: Number(job.violation_candidates || 0),
+    durationSeconds: job.duration_seconds ?? null,
+    frameWidth: job.frame_width ?? null,
+    frameHeight: job.frame_height ?? null,
+    speedLimit: limit.limitKmh,
+    applicableLimit: limit,
+    resultSummary,
+    method: autoCalibration?.method || resultSummary?.calibrationMethod || null,
+    confidence: autoCalibration?.confidence ?? resultSummary?.confidence ?? null,
+    vanishingPoint: autoCalibration?.vanishingPoint || resultSummary?.vanishingPoint || null,
+    errorMessage: job.error_message || null,
+    speedUnavailableReason: speedPermitted
+      ? null
+      : (cameraMovement
+          ? 'CAMERA MOVEMENT DETECTED'
+          : (job.status === 'Completed' ? resultSummary?.speedUnavailableReason || 'PHYSICAL SPEED CALIBRATION UNAVAILABLE' : null)),
+    videoUrl: job.source_path
+      ? createSignedAssetUrl(req, `/api/processing/jobs/${job.id}/video`, 900)
+      : null,
+    previewFrameUrl: job.preview_frame_path
+      ? createSignedAssetUrl(req, `/api/processing/jobs/${job.id}/preview`, 900)
+      : null,
+  };
+}
+
+const browserVideoTranscodes = new Map();
+
+function transcodeToBrowserMp4(sourcePath, destinationPath) {
+  if (browserVideoTranscodes.has(destinationPath)) {
+    return browserVideoTranscodes.get(destinationPath);
+  }
+  const promise = new Promise((resolve) => {
+    const tempPath = `${destinationPath}.${crypto.randomUUID()}.tmp.mp4`;
+    const ffmpeg = spawn(ffmpegPath || 'ffmpeg', [
+      '-v', 'error',
+      '-y',
+      '-i', sourcePath,
+      '-an',
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '23',
+      '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart',
+      tempPath,
+    ], { windowsHide: true });
+    ffmpeg.stderr.on('data', () => {});
+    ffmpeg.stdout.on('data', () => {});
+    ffmpeg.on('error', () => {
+      fs.rmSync(tempPath, { force: true });
+      resolve(false);
+    });
+    ffmpeg.on('close', (code) => {
+      if (code === 0 && fs.existsSync(tempPath)) {
+        try {
+          fs.renameSync(tempPath, destinationPath);
+          resolve(true);
+          return;
+        } catch {
+          // Fall through to source fallback.
+        }
+      }
+      fs.rmSync(tempPath, { force: true });
+      resolve(false);
+    });
+  }).finally(() => {
+    browserVideoTranscodes.delete(destinationPath);
+  });
+  browserVideoTranscodes.set(destinationPath, promise);
+  return promise;
+}
+
+async function serveBrowserVideo(req, res, sourcePath, cacheKey) {
+  if (!sourcePath || !fs.existsSync(sourcePath)) {
+    if (!res.headersSent) res.status(404).json({ error: 'Video file is unavailable.' });
+    return;
+  }
+  let resolvedSource;
+  try {
+    resolvedSource = resolveStoredPath(sourcePath);
+  } catch (error) {
+    if (!res.headersSent) res.status(error.status || 403).json({ error: error.message });
+    return;
+  }
+  const safeKey = String(cacheKey).replace(/[^A-Za-z0-9_-]/g, '_');
+  const cachePath = path.join(previewDir, `${safeKey}-browser.mp4`);
+  try {
+    if (fs.existsSync(cachePath) &&
+        fs.statSync(cachePath).mtimeMs >= fs.statSync(resolvedSource).mtimeMs) {
+      return res.sendFile(cachePath);
+    }
+  } catch {
+    // Re-transcode if cache stat fails.
+  }
+  try {
+    const ok = await transcodeToBrowserMp4(resolvedSource, cachePath);
+    if (!res.headersSent) return res.sendFile(ok ? cachePath : resolvedSource);
+  } catch (error) {
+    if (!res.headersSent) {
+      res.status(error.status || 500).json({ error: error.message || 'Failed to stream video.' });
+    }
+  }
+  return undefined;
+}
+
+const activeVideoJobs = new Set();
+
+async function runVideoAnalysisJob(jobId, opts = {}, actor = {}) {
+  if (activeVideoJobs.has(jobId)) {
+    throw new Error('Video job is already running.');
+  }
+  activeVideoJobs.add(jobId);
+  let stage = 'Preparing video analysis';
+  let cameraMovementDetected = false;
+  try {
+    const job = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(jobId);
+    if (!job) throw new Error('Processing job not found.');
+    if (!job.source_path || !fs.existsSync(job.source_path)) {
+      throw new Error('The uploaded video file is missing from storage.');
+    }
+    const settings = getSystemSettings();
+    const form = new FormData();
+    const blob = await fs.openAsBlob(job.source_path, { type: videoMimeForName(job.source_name) });
+    let uploadName = path.basename(job.source_name || 'video.mp4');
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(path.extname(uploadName).toLowerCase())) {
+      uploadName += '.mp4';
+    }
+    form.append('video', blob, uploadName);
+    form.append('confidence', String(opts.confidence ?? settings?.detection_confidence ?? 0.25));
+
+    const refDistance = opts.referenceDistanceMetres ?? job.reference_distance_metres;
+    if (refDistance != null && refDistance !== '') {
+      form.append('referenceDistanceMetres', String(refDistance));
+    }
+    const rawPoints = opts.referencePoints ?? parseJsonValue(job.reference_points_json, null);
+    if (rawPoints != null) {
+      form.append('referencePoints', typeof rawPoints === 'string' ? rawPoints : JSON.stringify(rawPoints));
+    }
+    const validatedHomography = getValidatedHomographyForCamera(job.camera_id);
+    if (validatedHomography) {
+      form.append('validatedHomography', JSON.stringify(validatedHomography));
+    }
+    form.append('sessionId', `${job.job_code}-${Date.now()}`);
+    const hfov = opts.hfovDeg
+      ?? job.hfov_deg
+      ?? (process.env.LANELENS_CAMERA_HFOV_DEG ? Number(process.env.LANELENS_CAMERA_HFOV_DEG) : null);
+    if (hfov != null && Number.isFinite(Number(hfov))) {
+      form.append('hfovDeg', String(hfov));
+    }
+
+    stage = 'Sending video to computer vision service';
+    const response = await fetch(`${cvServiceUrl}/analyze-video`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(30 * 60 * 1000),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text);
+        detail = parsed.detail || parsed.error || text;
+      } catch {
+        // Keep raw text when not JSON.
+      }
+      throw new Error(detail || `Computer vision service returned status ${response.status}.`);
+    }
+    if (!response.body) {
+      throw new Error('The CV service returned no analysis stream.');
+    }
+
+    let finalPayload = null;
+    const handleMessage = (message) => {
+      if (!message || typeof message !== 'object') return;
+      if (message.type === 'error') {
+        throw new Error(message.detail || 'Computer vision video analysis failed.');
+      }
+      if (message.type === 'calibration') {
+        const autoCal = message.autoCalibration || {};
+        let previewPath = null;
+        if (autoCal.previewFrame) {
+          const base64 = String(autoCal.previewFrame).includes(',')
+            ? String(autoCal.previewFrame).split(',', 2)[1]
+            : String(autoCal.previewFrame);
+          try {
+            previewPath = path.join(previewDir, `job-${jobId}-calibration.jpg`);
+            fs.writeFileSync(previewPath, Buffer.from(base64, 'base64'));
+          } catch {
+            previewPath = null;
+          }
+        }
+        const userRefPoints = Array.isArray(autoCal.userReferencePoints) && autoCal.userReferencePoints.length >= 2
+          ? JSON.stringify(autoCal.userReferencePoints.slice(0, 2))
+          : null;
+        db.prepare(`
+          UPDATE processing_jobs
+          SET stage = ?, auto_calibration_json = ?, calibration_status = ?,
+              physical_scale_established = ?, speed_permitted = ?,
+              reference_distance_metres = COALESCE(?, reference_distance_metres),
+              reference_points_json = COALESCE(?, reference_points_json),
+              hfov_deg = COALESCE(?, hfov_deg),
+              preview_frame_path = COALESCE(?, preview_frame_path)
+          WHERE id = ?
+        `).run(
+          'Road calibration estimated',
+          JSON.stringify(cleanAutoCalibration(autoCal)),
+          message.calibrationStatus || autoCal.status || null,
+          (autoCal.physicalScaleEstablished || message.physicalScaleEstablished) ? 1 : 0,
+          (autoCal.speedPermitted || message.speedPermitted) ? 1 : 0,
+          autoCal.referenceDistanceMetres ?? null,
+          userRefPoints,
+          autoCal.hfovDeg ?? null,
+          previewPath,
+          jobId
+        );
+      } else if (message.type === 'progress') {
+        cameraMovementDetected = cameraMovementDetected || Boolean(message.cameraMovementDetected);
+        stage = message.stage || stage;
+        const progressValue = Math.min(99, Math.max(0, Number(message.progress) || 0));
+        db.prepare(`
+          UPDATE processing_jobs
+          SET progress = MAX(progress, MIN(99.0, ?)), stage = ?,
+              vehicles_detected = ?, plates_recognized = ?,
+              camera_movement_detected = ?
+          WHERE id = ?
+        `).run(
+          progressValue,
+          stage,
+          Number(message.vehiclesDetected || 0),
+          Number(message.platesRecognized || 0),
+          cameraMovementDetected ? 1 : 0,
+          jobId
+        );
+      } else if (message.type === 'final') {
+        finalPayload = message;
+      }
+    };
+
+    stage = 'Detecting, tracking and reading plates';
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          try {
+            handleMessage(JSON.parse(line));
+          } catch (parseOrHandleError) {
+            if (parseOrHandleError instanceof SyntaxError) {
+              throw new Error(`Invalid CV stream event: ${parseOrHandleError.message}`);
+            }
+            throw parseOrHandleError;
+          }
+        }
+        newline = buffer.indexOf('\n');
+      }
+    }
+    buffer += decoder.decode();
+    const trailing = buffer.trim();
+    if (trailing) {
+      try {
+        handleMessage(JSON.parse(trailing));
+      } catch (parseOrHandleError) {
+        if (parseOrHandleError instanceof SyntaxError) {
+          throw new Error(`Invalid CV stream event: ${parseOrHandleError.message}`);
+        }
+        throw parseOrHandleError;
+      }
+    }
+
+    if (!finalPayload) {
+      throw new Error('The CV service did not return a final analysis summary.');
+    }
+
+    stage = 'Saving detections and violation candidates';
+    const settingsAtSave = getSystemSettings();
+    const ocrThreshold = Number(settingsAtSave?.ocr_confidence ?? 0.75);
+    const defaultFine = Number(settingsAtSave?.default_fine_amount ?? 500);
+    const speedPermittedFinal = Boolean(finalPayload.speedPermitted && !finalPayload.cameraMovementDetected);
+    const physicalScale = Boolean(finalPayload.physicalScaleEstablished);
+    const movementDetected = Boolean(finalPayload.cameraMovementDetected || cameraMovementDetected);
+    cameraMovementDetected = movementDetected;
+    const camera = job.camera_id
+      ? db.prepare('SELECT * FROM cameras WHERE id = ?').get(job.camera_id)
+      : null;
+    const activeCal = job.camera_id
+      ? db.prepare(`
+          SELECT * FROM camera_calibrations
+          WHERE camera_id = ? AND active = 1
+          ORDER BY id DESC LIMIT 1
+        `).get(job.camera_id)
+      : null;
+    const autoCalClean = cleanAutoCalibration(finalPayload.autoCalibration || parseJsonObj(job.auto_calibration_json));
+    const createdViolationIds = [];
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM vehicle_detections WHERE job_id = ?').run(jobId);
+      db.prepare(`
+        DELETE FROM violations
+        WHERE job_id = ? AND status NOT IN ('Approved', 'Rejected') AND challan_code IS NULL
+      `).run(jobId);
+
+      for (const vehicle of finalPayload.vehicles || []) {
+        const ocr = vehicle.ocr || {};
+        const aggregate = vehicle.plateAggregate || {};
+        const plateStatus = vehicle.plateStatus || aggregate.status || ocr.status || 'UNREADABLE';
+        const plateCandidate = normalizeRegistration(
+          vehicle.registrationNumber || aggregate.registrationNumber || ocr.registrationNumber
+        );
+        const rawConfidence = Number(vehicle.plateConfidence ?? aggregate.confidence ?? ocr.confidence ?? 0);
+        const plateConfidence = Number.isFinite(rawConfidence) ? rawConfidence : 0;
+        const verifiedPlate = isIndianPlate(plateCandidate) &&
+          plateConfidence >= ocrThreshold &&
+          plateStatus === 'VERIFIED';
+        const reviewablePlate = (verifiedPlate || isIndianPlate(plateCandidate)) ? plateCandidate : null;
+        const vehicleCategory = normalizeVehicleCategory(vehicle.vehicleCategory);
+        const measuredSpeed = vehicle.measuredSpeedKmh != null ? Number(vehicle.measuredSpeedKmh) : null;
+        const reliableSpeed = Boolean(
+          speedPermittedFinal &&
+          vehicle.speedReliable &&
+          measuredSpeed != null &&
+          Number.isFinite(measuredSpeed)
+        );
+        const speedUnavailableReason = reliableSpeed
+          ? null
+          : (movementDetected
+              ? 'CAMERA MOVEMENT DETECTED'
+              : (vehicle.speedUnavailableReason || (!physicalScale
+                  ? 'PHYSICAL SPEED CALIBRATION UNAVAILABLE'
+                  : 'Insufficient stable tracked displacement for a reliable speed measurement.')));
+        const timestampIso = vehicle.timestamp || isoNow();
+        const vehiclePath = saveEvidenceImage(vehicle.vehicleCrop, 'vehicle');
+        const platePath = saveEvidenceImage(ocr.plateCrop || aggregate.plateCrop, 'plate');
+        const framePath = saveEvidenceImage(vehicle.evidenceFrame, 'frame') || vehiclePath;
+        const consensusClean = stripPlateCrop(aggregate);
+
+        const detectionId = insertRow('vehicle_detections', {
+          job_id: jobId,
+          tracking_id: Number(vehicle.trackingId),
+          vehicle_category: vehicleCategory,
+          confidence: Number(vehicle.confidence ?? 0),
+          measured_speed_kmh: reliableSpeed ? measuredSpeed : null,
+          speed_confidence: reliableSpeed ? (vehicle.speed?.confidence ?? null) : null,
+          calibration_reliable: reliableSpeed ? 1 : 0,
+          frame_number: vehicle.frameNumber ?? null,
+          timestamp: timestampIso,
+          bbox_json: vehicle.bbox ? JSON.stringify(vehicle.bbox) : null,
+          vehicle_crop_path: vehiclePath,
+          plate_crop_path: platePath,
+          plate_registration_number: reviewablePlate,
+          plate_confidence: plateConfidence,
+          ocr_status: plateStatus,
+          plate_bbox_json: (vehicle.plateBbox || ocr.plateBbox || aggregate.plateBbox)
+            ? JSON.stringify(vehicle.plateBbox || ocr.plateBbox || aggregate.plateBbox)
+            : null,
+          ocr_engine: ocr.engine || aggregate.engine || null,
+          evidence_frame_path: framePath,
+          plate_raw_text: ocr.rawText || aggregate.rawText || null,
+          plate_engine: ocr.engine || aggregate.engine || null,
+          plate_sample_count: ocr.sampleCount ?? aggregate.sampleCount ?? null,
+          speed_interval_seconds: vehicle.speedIntervalSeconds ?? vehicle.speed?.speedIntervalSeconds ?? null,
+          speed_sample_count: vehicle.speedSampleCount ?? vehicle.speed?.speedSampleCount ?? null,
+          speed_status: reliableSpeed ? 'AVAILABLE' : 'UNAVAILABLE',
+          speed_unavailable_reason: speedUnavailableReason,
+          frame_timestamp_seconds: vehicle.timestampSeconds ?? null,
+          first_seen_seconds: vehicle.firstSeenSeconds ?? null,
+          last_seen_seconds: vehicle.lastSeenSeconds ?? null,
+        });
+
+        if (!speedPermittedFinal || !reliableSpeed) continue;
+        const limit = getApplicableLimit(camera, vehicleCategory, timestampIso);
+        if (!limit || measuredSpeed <= limit.limitKmh) continue;
+
+        const trackingEventKey = `video:${job.id}:${vehicle.trackingId}`;
+        const duplicate = db.prepare(`
+          SELECT id FROM violations
+          WHERE (job_id = ? AND tracking_id = ?) OR tracking_event_key = ?
+        `).get(jobId, Number(vehicle.trackingId), trackingEventKey);
+        if (duplicate) continue;
+
+        const ownerMatch = matchOwnerByRegistration(reviewablePlate);
+        const snap = ownerSnapshot(ownerMatch);
+        const fineRule = resolveFineRule(vehicleCategory, timestampIso);
+        const fineAmount = fineRule?.amount ?? defaultFine;
+        const violationStatus = verifiedPlate
+          ? 'Pending Review'
+          : (isIndianPlate(plateCandidate) ? 'Plate Verification Required' : 'NEEDS REVIEW');
+        const violationCode = `VIOL-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+        const violationId = insertRow('violations', {
+          violation_code: violationCode,
+          job_id: jobId,
+          camera_id: job.camera_id || null,
+          road_segment_id: camera?.road_segment_id || null,
+          detection_id: detectionId,
+          tracking_id: Number(vehicle.trackingId),
+          vehicle_category: vehicleCategory,
+          registration_number: reviewablePlate,
+          plate_confidence: plateConfidence,
+          measured_speed_kmh: measuredSpeed,
+          speed_confidence: vehicle.speed?.confidence ?? null,
+          applicable_limit_kmh: limit.limitKmh,
+          applicable_limit_effective_from: limit.effectiveFrom,
+          excess_speed_kmh: measuredSpeed - limit.limitKmh,
+          status: violationStatus,
+          evidence_frame_path: framePath,
+          evidence_video_path: job.source_path,
+          vehicle_image_path: vehiclePath,
+          plate_crop_path: platePath,
+          applicable_limit_source: limit.source,
+          captured_at: timestampIso,
+          created_at: isoNow(),
+          tracking_event_key: trackingEventKey,
+          calibration_id: activeCal?.id || null,
+          calibration_version: activeCal?.version || null,
+          ocr_engine: ocr.engine || aggregate.engine || null,
+          ocr_status: plateStatus,
+          plate_consensus_json: consensusClean && Object.keys(consensusClean).length
+            ? JSON.stringify(consensusClean)
+            : null,
+          owner_registration_id: ownerMatch.registrationId,
+          owner_match_status: ownerMatch.status,
+          fine_rule_id: fineRule?.id || null,
+          fine_amount: fineAmount,
+          liability_status: fineRule ? 'RULE AVAILABLE' : 'DEFAULT FINE',
+          record_type: 'INTERNAL VIOLATION RECORD',
+          violation_reason: `Overspeed: measured ${Number(measuredSpeed.toFixed(1))} km/h against ${limit.limitKmh} km/h limit`,
+          processing_status: 'PENDING REVIEW',
+          record_label: RECORD_LABEL,
+          owner_name: snap.ownerName,
+          owner_mobile_masked: snap.ownerMobileMasked,
+          speed_interval_seconds: vehicle.speedIntervalSeconds ?? vehicle.speed?.speedIntervalSeconds ?? null,
+          speed_sample_count: vehicle.speedSampleCount ?? vehicle.speed?.speedSampleCount ?? null,
+          evidence_video_start_seconds: vehicle.timestampSeconds ?? null,
+          auto_calibration_json: autoCalClean ? JSON.stringify(autoCalClean) : null,
+        });
+        createdViolationIds.push(violationId);
+      }
+
+      const finalVideo = finalPayload.video || {};
+      const speedUnavailableSummary = speedPermittedFinal
+        ? null
+        : (movementDetected ? 'CAMERA MOVEMENT DETECTED'
+          : finalVideo.timingValid === false ? 'VIDEO TIMESTAMPS UNRELIABLE'
+          : 'PHYSICAL SPEED CALIBRATION UNAVAILABLE');
+      const userRefPoints = Array.isArray(finalPayload.autoCalibration?.userReferencePoints) &&
+        finalPayload.autoCalibration.userReferencePoints.length >= 2
+        ? JSON.stringify(finalPayload.autoCalibration.userReferencePoints.slice(0, 2))
+        : null;
+      db.prepare(`
+        UPDATE processing_jobs
+        SET status = 'Completed', progress = 100, stage = 'Completed',
+            completed_at = ?, error_message = NULL,
+            vehicles_detected = ?, plates_recognized = ?,
+            speed_measurements_count = ?, violation_candidates = ?,
+            camera_movement_detected = ?, duration_seconds = ?, fps = ?,
+            frame_width = ?, frame_height = ?, calibration_status = ?,
+            physical_scale_established = ?, speed_permitted = ?,
+            auto_calibration_json = COALESCE(?, auto_calibration_json),
+            reference_points_json = COALESCE(?, reference_points_json),
+            result_summary_json = ?
+        WHERE id = ?
+      `).run(
+        isoNow(),
+        Number(finalPayload.vehiclesDetected ?? (finalPayload.vehicles || []).length),
+        Number(finalPayload.platesRecognized || 0),
+        Number(finalPayload.speedMeasurements || 0),
+        createdViolationIds.length,
+        movementDetected ? 1 : 0,
+        finalVideo.durationSeconds ?? null,
+        finalVideo.fps ?? null,
+        finalVideo.width ?? null,
+        finalVideo.height ?? null,
+        finalPayload.calibrationStatus || autoCalClean?.status || null,
+        physicalScale ? 1 : 0,
+        speedPermittedFinal ? 1 : 0,
+        autoCalClean ? JSON.stringify(autoCalClean) : null,
+        userRefPoints,
+        JSON.stringify({
+          speedUnavailableReason: speedUnavailableSummary,
+          limitations: finalPayload.limitations || [],
+          cameraMovementDetected: movementDetected,
+          physicalScaleEstablished: physicalScale,
+          speedPermitted: speedPermittedFinal,
+          video: finalVideo,
+          calibrationMethod: autoCalClean?.method || null,
+          confidence: autoCalClean?.confidence ?? null,
+          vanishingPoint: autoCalClean?.vanishingPoint || null,
+        }),
+        jobId
+      );
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* already closed */ }
+      throw error;
+    }
+
+    audit(
+      { user: actor?.user || null, ip: actor?.ip || null },
+      'VIDEO_JOB_PROCESSED',
+      'processing_job',
+      jobId,
+      {
+        vehicles: Number(finalPayload.vehiclesDetected || 0),
+        violations: createdViolationIds.length,
+        speedPermitted: speedPermittedFinal,
+      }
+    );
+  } catch (error) {
+    try {
+      const row = db.prepare('SELECT progress FROM processing_jobs WHERE id = ?').get(jobId);
+      const previous = Number(row?.progress ?? 0);
+      const safeProgress = Number.isFinite(previous) ? Math.min(99, Math.max(0, previous)) : 0;
+      const causeCode = error?.cause?.code || null;
+      const message = error?.name === 'TimeoutError'
+        ? 'Video analysis timed out at the computer vision service.'
+        : (error?.message || 'Video analysis failed.');
+      db.prepare(`
+        UPDATE processing_jobs
+        SET status = 'Failed', stage = 'Failed', progress = ?,
+            error_message = ?, completed_at = ?
+        WHERE id = ?
+      `).run(
+        safeProgress,
+        causeCode ? `${message} (${causeCode})` : message,
+        isoNow(),
+        jobId
+      );
+    } catch (dbError) {
+      console.error('Failed to record video job failure:', dbError.message);
+    }
+  } finally {
+    activeVideoJobs.delete(jobId);
+  }
 }
 
 function requireText(value, field) {
@@ -473,81 +1186,88 @@ router.patch('/validation/:key', requireRole('admin'), (req, res) => {
   });
 });
 
+function settingsResponse(row) {
+  return {
+    defaultSpeedLimitKmh: Number(row?.default_speed_limit_kmh ?? 60),
+    defaultLimitSource: row?.default_limit_source || 'Default speed limit (60 km/h)',
+    defaultLimitEffectiveFrom: row?.default_limit_effective_from || '2026-01-01',
+    defaultFineAmount: Number(row?.default_fine_amount ?? 500),
+    detectionConfidence: Number(row?.detection_confidence ?? 0.25),
+    ocrConfidence: Number(row?.ocr_confidence ?? 0.75),
+  };
+}
+
 router.get('/settings', (_req, res) => {
-    const settings = getSystemSettings();
-    res.json({
-      settings: {
-        defaultSpeedLimitKmh: settings?.default_speed_limit_kmh ?? null,
-        defaultLimitSource: settings?.default_limit_source || null,
-        defaultLimitEffectiveFrom: settings?.default_limit_effective_from || null,
-        detectionConfidence: Number(settings?.detection_confidence ?? 0.25),
-        ocrConfidence: Number(settings?.ocr_confidence ?? 0.75),
-      },
-    });
+  res.json({ settings: settingsResponse(getSystemSettings()) });
 });
 
 router.put('/settings', requireRole('admin'), (req, res) => {
-    try {
-      const current = getSystemSettings();
-      const defaultSpeedLimit = Object.prototype.hasOwnProperty.call(
-        req.body || {},
-        'defaultSpeedLimitKmh'
-      )
-        ? (req.body.defaultSpeedLimitKmh == null
-            ? null
-            : requirePositiveNumber(req.body.defaultSpeedLimitKmh, 'Default speed limit'))
-        : current.default_speed_limit_kmh;
-      const defaultLimitSource = typeof req.body?.defaultLimitSource === 'string'
-        ? req.body.defaultLimitSource.trim() || null
-        : current.default_limit_source;
-      const defaultLimitEffectiveFrom = typeof req.body?.defaultLimitEffectiveFrom === 'string'
-        ? req.body.defaultLimitEffectiveFrom.trim() || null
-        : current.default_limit_effective_from;
-      if (defaultLimitEffectiveFrom && !Number.isFinite(Date.parse(defaultLimitEffectiveFrom))) {
-        return res.status(400).json({ error: 'Default limit effective date must be valid.' });
+  try {
+    const current = getSystemSettings();
+    const body = req.body || {};
+    const defaultSpeedLimit = Object.prototype.hasOwnProperty.call(body, 'defaultSpeedLimitKmh')
+      ? requirePositiveNumber(body.defaultSpeedLimitKmh, 'Default speed limit')
+      : Number(current.default_speed_limit_kmh ?? 60);
+
+    let defaultFine = Number(current.default_fine_amount ?? 500);
+    if (Object.prototype.hasOwnProperty.call(body, 'defaultFineAmount')) {
+      const rawFine = body.defaultFineAmount;
+      const parsedFine = rawFine === null || rawFine === '' ? NaN : Number(rawFine);
+      if (!Number.isFinite(parsedFine) || parsedFine < 0) {
+        return res.status(400).json({ error: 'Default fine amount must be zero or a positive number.' });
       }
-      const detectionConfidence = req.body?.detectionConfidence == null
-        ? current.detection_confidence
-        : Number(req.body.detectionConfidence);
-      const ocrConfidence = req.body?.ocrConfidence == null
-        ? current.ocr_confidence
-        : Number(req.body.ocrConfidence);
-      if (!Number.isFinite(detectionConfidence) || detectionConfidence < 0.05 || detectionConfidence > 0.95) {
-        return res.status(400).json({ error: 'Detection confidence must be between 0.05 and 0.95.' });
-      }
-      if (!Number.isFinite(ocrConfidence) || ocrConfidence < 0 || ocrConfidence > 1) {
-        return res.status(400).json({ error: 'OCR confidence must be between 0 and 1.' });
-      }
-      db.prepare(`
-        UPDATE system_settings
-        SET default_speed_limit_kmh = ?,
-            default_limit_source = ?,
-            default_limit_effective_from = ?,
-            detection_confidence = ?,
-            ocr_confidence = ?,
-            updated_at = ?
-        WHERE id = 1
-      `).run(
-        defaultSpeedLimit,
-        defaultLimitSource,
-        defaultLimitEffectiveFrom,
-        detectionConfidence,
-        ocrConfidence,
-        isoNow()
-      );
-      const updated = getSystemSettings();
-      res.json({
-        settings: {
-          defaultSpeedLimitKmh: updated.default_speed_limit_kmh,
-          defaultLimitSource: updated.default_limit_source,
-          defaultLimitEffectiveFrom: updated.default_limit_effective_from,
-          detectionConfidence: updated.detection_confidence,
-          ocrConfidence: updated.ocr_confidence,
-        },
-      });
-    } catch (error) {
-      res.status(error.status || 500).json({ error: error.message });
+      defaultFine = parsedFine;
     }
+
+    const suppliedSource = typeof body.defaultLimitSource === 'string'
+      ? body.defaultLimitSource.trim()
+      : '';
+    const currentSource = current.default_limit_source && current.default_limit_source !== 'QA test limit'
+      ? current.default_limit_source
+      : '';
+    const defaultLimitSource = suppliedSource || currentSource || 'Configured speed limit';
+    const suppliedEffective = typeof body.defaultLimitEffectiveFrom === 'string'
+      ? body.defaultLimitEffectiveFrom.trim()
+      : '';
+    const defaultLimitEffectiveFrom = suppliedEffective || current.default_limit_effective_from || '2026-01-01';
+    if (!Number.isFinite(Date.parse(defaultLimitEffectiveFrom))) {
+      return res.status(400).json({ error: 'Default limit effective date must be valid.' });
+    }
+    const detectionConfidence = body.detectionConfidence == null
+      ? current.detection_confidence
+      : Number(body.detectionConfidence);
+    const ocrConfidence = body.ocrConfidence == null
+      ? current.ocr_confidence
+      : Number(body.ocrConfidence);
+    if (!Number.isFinite(detectionConfidence) || detectionConfidence < 0.05 || detectionConfidence > 0.95) {
+      return res.status(400).json({ error: 'Detection confidence must be between 0.05 and 0.95.' });
+    }
+    if (!Number.isFinite(ocrConfidence) || ocrConfidence < 0 || ocrConfidence > 1) {
+      return res.status(400).json({ error: 'OCR confidence must be between 0 and 1.' });
+    }
+    db.prepare(`
+      UPDATE system_settings
+      SET default_speed_limit_kmh = ?,
+          default_limit_source = ?,
+          default_limit_effective_from = ?,
+          default_fine_amount = ?,
+          detection_confidence = ?,
+          ocr_confidence = ?,
+          updated_at = ?
+      WHERE id = 1
+    `).run(
+      defaultSpeedLimit,
+      defaultLimitSource,
+      defaultLimitEffectiveFrom,
+      defaultFine,
+      detectionConfidence,
+      ocrConfidence,
+      isoNow()
+    );
+    res.json({ settings: settingsResponse(getSystemSettings()) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message });
+  }
 });
 
 router.get('/road-segments', (_req, res) => {
@@ -615,14 +1335,11 @@ router.post('/road-segments/:id/speed-limits', requireRole('admin'), (req, res) 
     const effectiveTo = typeof req.body?.effectiveTo === 'string' && req.body.effectiveTo.trim()
       ? req.body.effectiveTo.trim()
       : null;
-    if (effectiveTo && (!Number.isFinite(Date.parse(effectiveTo)) || Date.parse(effectiveTo) < Date.parse(effectiveFrom))) {
-      return res.status(400).json({ error: 'End date must be valid and not precede the start date.' });
-    }
     const result = db.prepare(`
       INSERT INTO speed_limits (
         road_segment_id, vehicle_category, limit_kmh, source, effective_from, effective_to, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, normalizeVehicleCategory(vehicleCategory), limitKmh, source, new Date(effectiveFrom).toISOString(), effectiveTo ? new Date(effectiveTo).toISOString() : null, isoNow());
+    `).run(id, vehicleCategory, limitKmh, source, effectiveFrom, effectiveTo, isoNow());
     const limit = db.prepare('SELECT * FROM speed_limits WHERE id = ?').get(result.lastInsertRowid);
     res.status(201).json({ limit });
   } catch (error) {
@@ -687,6 +1404,7 @@ router.post('/cameras', requireRole('admin'), (req, res) => {
 });
 
 router.post('/cameras/:id/connect', requireRole('admin'), (req, res) => {
+  if (process.env.LANELENS_ENABLE_NETWORK_CAMERAS !== 'true') return res.status(503).json({ error: 'Network cameras are disabled.' });
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'Invalid camera ID.' });
@@ -698,7 +1416,6 @@ router.post('/cameras/:id/connect', requireRole('admin'), (req, res) => {
   if (!['RTSP', 'IP'].includes(camera.source_type)) {
     return res.status(400).json({ error: 'This endpoint is for network camera sources only.' });
   }
-  if (process.env.LANELENS_ENABLE_NETWORK_CAMERAS !== 'true') return res.status(503).json({ error: 'Network cameras are disabled; enable only on an isolated trusted camera network.' });
   const sourceUri = typeof req.body?.sourceUri === 'string' ? req.body.sourceUri.trim() : camera.source_uri;
   if (typeof sourceUri !== 'string' || !/^rtsps?:\/\//i.test(sourceUri)) {
     db.prepare("UPDATE cameras SET status = 'Offline', updated_at = ? WHERE id = ?")
@@ -715,17 +1432,17 @@ router.post('/cameras/:id/connect', requireRole('admin'), (req, res) => {
   const probe = spawn(ffmpegPath || 'ffmpeg', [
     '-v', 'error',
     '-rtsp_transport', 'tcp',
-    '-timeout', '5000000',
+    '-stimeout', '5000000',
     '-i', sourceUri,
     '-t', '5',
     '-f', 'null',
     '-',
   ], { windowsHide: true });
 
-  const probeTimeout = setTimeout(() => probe.kill('SIGKILL'), 15000);
-  probe.stdout.resume();
-  probe.stderr.resume();
-  probe.once('close', () => clearTimeout(probeTimeout));
+  let stderr = '';
+  let stdout = '';
+  probe.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+  probe.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
   probe.on('error', () => {
     db.prepare("UPDATE cameras SET status = 'Offline', updated_at = ? WHERE id = ?")
       .run(isoNow(), id);
@@ -782,15 +1499,303 @@ router.get('/cameras/:id/stream', (req, res) => {
       .run(code === 0 ? 'Offline' : 'Offline', isoNow(), id);
     if (!res.writableEnded) res.end();
   });
-  res.on('close', () => {
+  req.on('close', () => {
     if (!ffmpeg.killed) ffmpeg.kill();
   });
 });
+
+async function handleLiveAutoDetect(req, res, image) {
+  const rawCameraId = req.body?.cameraId;
+  const cameraId = rawCameraId === '' || rawCameraId == null ? null : Number(rawCameraId);
+  if (cameraId !== null && (!Number.isInteger(cameraId) || cameraId <= 0)) {
+    return res.status(400).json({ error: 'Invalid camera ID.' });
+  }
+  const camera = cameraId == null
+    ? null
+    : db.prepare('SELECT * FROM cameras WHERE id = ?').get(cameraId);
+  if (cameraId != null && !camera) {
+    return res.status(404).json({ error: 'Camera not found.' });
+  }
+  let referenceOptions;
+  try {
+    referenceOptions = normalizeReferenceOptions({
+      referenceDistanceMetres: req.body?.referenceDistanceMetres,
+      referencePoints: req.body?.referencePoints,
+      hfovDeg: req.body?.hfovDeg,
+    });
+  } catch (error) {
+    return res.status(error.status || 400).json({ error: error.message });
+  }
+  const sessionId = typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+    ? req.body.sessionId.trim().slice(0, 100)
+    : crypto.randomUUID();
+  const cameraLabel = typeof req.body?.cameraLabel === 'string' && req.body.cameraLabel.trim()
+    ? req.body.cameraLabel.trim().slice(0, 200)
+    : 'Browser webcam';
+  const confidence = Number(req.body?.confidence ?? getSystemSettings()?.detection_confidence ?? 0.25);
+  const settings = getSystemSettings();
+  const validatedHomography = getValidatedHomographyForCamera(cameraId) || req.body?.validatedHomography || null;
+
+  try {
+    const response = await fetch(`${cvServiceUrl}/detect-frame`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image,
+        cameraId,
+        cameraLabel,
+        confidence: Number.isFinite(confidence) ? confidence : 0.25,
+        timestamp: req.body?.timestamp || isoNow(),
+        sessionId,
+        autoCalibrate: true,
+        referenceDistanceMetres: referenceOptions.referenceDistanceMetres,
+        referencePoints: referenceOptions.referencePoints,
+        validatedHomography,
+        hfovDeg: referenceOptions.hfovDeg,
+      }),
+      signal: AbortSignal.timeout(90000),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return res.status(response.status).json({
+        error: payload.detail || payload.error || 'Frame processing failed.',
+      });
+    }
+
+    const cameraMotionStatus = payload.cameraMotionStatus || payload.cameraMotion?.status || 'INSUFFICIENT DATA';
+    const cameraMotionStable = cameraMotionStatus === 'STABLE';
+    const cameraMovementDetected = Boolean(
+      payload.cameraMovementDetected || cameraMotionStatus === 'MOVEMENT DETECTED'
+    );
+    const physicalScaleEstablished = Boolean(payload.physicalScaleEstablished);
+    const speedPermitted = Boolean(payload.speedPermitted !== false && physicalScaleEstablished && !cameraMovementDetected);
+    const speedChallanEnabled = Boolean(
+      physicalScaleEstablished &&
+      payload.speedPermitted !== false &&
+      cameraMotionStable &&
+      !cameraMovementDetected
+    );
+    const calibrationStatus = cameraMovementDetected
+      ? 'CAMERA MOVEMENT DETECTED'
+      : (payload.calibrationStatus || (physicalScaleEstablished ? 'CALIBRATED' : 'PHYSICAL SPEED CALIBRATION UNAVAILABLE'));
+    const now = isoNow();
+    const applicableLimit = getApplicableLimit(camera, payload.detections?.[0]?.vehicleCategory || 'Car', now);
+    const speedByTrackingId = new Map(
+      (payload.speedMeasurements || [])
+        .filter((item) => item && item.reliable && Number.isFinite(Number(item.speedKmh)))
+        .map((item) => [Number(item.trackingId), item])
+    );
+    const autoCalClean = cleanAutoCalibration(payload.autoCalibration);
+    const speedUnavailableOverall = cameraMovementDetected
+      ? 'CAMERA MOVEMENT DETECTED'
+      : (!physicalScaleEstablished ? 'PHYSICAL SPEED CALIBRATION UNAVAILABLE' : null);
+
+    let sharedFramePath = null;
+    let violationCreated = false;
+    const createdViolations = [];
+    const detectionsForResponse = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const detection of payload.detections || []) {
+        const rawMeasurement = speedByTrackingId.get(Number(detection.trackingId)) ||
+          (detection.speed?.reliable ? detection.speed : null);
+        const useSpeed = Boolean(
+          speedChallanEnabled &&
+          rawMeasurement &&
+          Number.isFinite(Number(rawMeasurement.speedKmh ?? detection.measuredSpeedKmh))
+        );
+        const speedValue = useSpeed ? Number(rawMeasurement.speedKmh ?? detection.measuredSpeedKmh) : null;
+        const ocr = detection.ocr || {};
+        const aggregate = detection.plateAggregate || {};
+        const plateStatus = aggregate.status || detection.plateStatus || ocr.status || 'UNREADABLE';
+        const plateCandidate = normalizeRegistration(
+          aggregate.registrationNumber || ocr.registrationNumber || detection.registrationNumber
+        );
+        const rawPlateConf = Number(aggregate.confidence ?? ocr.confidence ?? detection.plateConfidence ?? 0);
+        const plateConfidence = Number.isFinite(rawPlateConf) ? rawPlateConf : 0;
+        const ocrThreshold = Number(settings?.ocr_confidence ?? 0.75);
+        const verifiedPlate = isIndianPlate(plateCandidate) &&
+          plateConfidence >= ocrThreshold &&
+          plateStatus === 'VERIFIED';
+        const reviewablePlate = (verifiedPlate || isIndianPlate(plateCandidate)) ? plateCandidate : null;
+        const ownerMatch = matchOwnerByRegistration(reviewablePlate);
+        const snap = ownerSnapshot(ownerMatch);
+        const vehicleCategory = normalizeVehicleCategory(detection.vehicleCategory);
+        const platePath = saveEvidenceImage(ocr.plateCrop || aggregate.plateCrop, 'plate');
+        const consensusClean = stripPlateCrop(aggregate);
+        const speedReason = speedValue != null
+          ? null
+          : (speedUnavailableOverall || detection.speedUnavailableReason || 'Insufficient valid tracked displacement for a reliable speed.');
+        const detectionConfidence = Number(detection.confidence ?? 0);
+
+        const detectionEntry = {
+          trackingId: detection.trackingId,
+          vehicleCategory,
+          confidence: detectionConfidence,
+          bbox: detection.bbox || null,
+          vehicleCrop: detection.vehicleCrop || null,
+          plateCrop: ocr.plateCrop || aggregate.plateCrop || null,
+          registrationNumber: reviewablePlate,
+          plateStatus,
+          plateConfidence,
+          measuredSpeedKmh: speedValue,
+          speedReliable: speedValue != null,
+          speedUnavailableReason: speedReason,
+          ocr: { ...ocr, plateCrop: undefined },
+          liveDetectionId: null,
+          violationId: null,
+        };
+        detectionsForResponse.push(detectionEntry);
+
+        const liveDetectionId = insertRow('live_detections', {
+          camera_id: cameraId,
+          camera_label: cameraLabel,
+          tracking_id: detection.trackingId ?? null,
+          vehicle_category: vehicleCategory,
+          confidence: detectionConfidence,
+          frame_width: payload.frameWidth ?? null,
+          frame_height: payload.frameHeight ?? null,
+          bbox_json: detection.bbox ? JSON.stringify(detection.bbox) : null,
+          measured_speed_kmh: speedValue,
+          speed_confidence: speedValue != null ? (rawMeasurement?.confidence ?? null) : null,
+          calibration_reliable: speedValue != null ? 1 : 0,
+          camera_session_id: sessionId,
+          calibration_version: speedChallanEnabled ? (payload.calibrationVersion || null) : null,
+          timestamp: now,
+          plate_registration_number: reviewablePlate,
+          plate_confidence: plateConfidence,
+          plate_crop_path: platePath,
+          plate_bbox_json: (ocr.plateBbox || aggregate.plateBbox) ? JSON.stringify(ocr.plateBbox || aggregate.plateBbox) : null,
+          ocr_status: plateStatus,
+          ocr_engine: ocr.engine || aggregate.engine || null,
+          plate_consensus_json: consensusClean && Object.keys(consensusClean).length
+            ? JSON.stringify(consensusClean)
+            : null,
+          tracking_confidence: detection.trackingConfidence ?? detectionConfidence,
+          speed_unavailable_reason: speedReason,
+        });
+
+        detectionsForResponse[detectionsForResponse.length - 1].liveDetectionId = liveDetectionId;
+
+        insertRow('plate_readings', {
+          live_detection_id: liveDetectionId,
+          registration_number: reviewablePlate,
+          confidence: plateConfidence,
+          ocr_status: plateStatus,
+          ocr_engine: ocr.engine || aggregate.engine || null,
+          plate_bbox_json: (ocr.plateBbox || aggregate.plateBbox) ? JSON.stringify(ocr.plateBbox || aggregate.plateBbox) : null,
+          plate_crop_path: platePath,
+          frame_number: detection.frameNumber ?? null,
+          timestamp: now,
+          created_at: now,
+        });
+
+        if (!speedChallanEnabled || speedValue == null || speedValue <= applicableLimit.limitKmh) continue;
+        const trackingEventKey = `live:${cameraId ?? 'browser'}:${sessionId}:${detection.trackingId}`;
+        if (db.prepare('SELECT id FROM violations WHERE tracking_event_key = ?').get(trackingEventKey)) continue;
+
+        const fineRule = resolveFineRule(vehicleCategory, now);
+        const fineAmount = fineRule?.amount ?? defaultFineAmount();
+        if (!sharedFramePath) sharedFramePath = saveEvidenceImage(image, 'frame');
+        const vehiclePath = saveEvidenceImage(detection.vehicleCrop, 'vehicle');
+        const violationCode = `VIOL-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+        const violationStatus = verifiedPlate
+          ? 'Pending Review'
+          : (isIndianPlate(plateCandidate) ? 'Plate Verification Required' : 'NEEDS REVIEW');
+        const violationId = insertRow('violations', {
+          violation_code: violationCode,
+          camera_id: cameraId,
+          road_segment_id: camera?.road_segment_id || null,
+          tracking_id: detection.trackingId != null ? Number(detection.trackingId) : null,
+          vehicle_category: vehicleCategory,
+          registration_number: reviewablePlate,
+          plate_confidence: plateConfidence,
+          measured_speed_kmh: speedValue,
+          speed_confidence: rawMeasurement?.confidence ?? null,
+          applicable_limit_kmh: applicableLimit.limitKmh,
+          applicable_limit_effective_from: applicableLimit.effectiveFrom,
+          excess_speed_kmh: speedValue - applicableLimit.limitKmh,
+          status: violationStatus,
+          evidence_frame_path: sharedFramePath,
+          evidence_video_path: null,
+          vehicle_image_path: vehiclePath,
+          plate_crop_path: platePath,
+          applicable_limit_source: applicableLimit.source,
+          captured_at: now,
+          created_at: now,
+          tracking_event_key: trackingEventKey,
+          calibration_id: null,
+          calibration_version: null,
+          ocr_engine: ocr.engine || aggregate.engine || null,
+          ocr_status: plateStatus,
+          plate_consensus_json: consensusClean && Object.keys(consensusClean).length
+            ? JSON.stringify(consensusClean)
+            : null,
+          owner_registration_id: ownerMatch.registrationId,
+          owner_match_status: ownerMatch.status,
+          fine_rule_id: fineRule?.id || null,
+          fine_amount: fineAmount,
+          liability_status: fineRule ? 'RULE AVAILABLE' : 'DEFAULT FINE',
+          record_type: 'INTERNAL VIOLATION RECORD',
+          violation_reason: `Overspeed: measured ${Number(speedValue.toFixed(1))} km/h against ${applicableLimit.limitKmh} km/h limit`,
+          processing_status: 'PENDING REVIEW',
+          record_label: RECORD_LABEL,
+          owner_name: snap.ownerName,
+          owner_mobile_masked: snap.ownerMobileMasked,
+          auto_calibration_json: autoCalClean ? JSON.stringify(autoCalClean) : null,
+        });
+        createdViolations.push({
+          id: violationId,
+          code: violationCode,
+          registrationNumber: reviewablePlate,
+        });
+        detectionEntry.violationId = violationId;
+        violationCreated = true;
+      }
+      db.exec('COMMIT');
+      for (const item of createdViolations) {
+        audit(req, 'VIOLATION_CREATED', 'violation', item.id, {
+          code: item.code,
+          registrationNumber: item.registrationNumber,
+        });
+      }
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* already closed */ }
+      throw error;
+    }
+
+    return res.json({
+      ...payload,
+      detections: detectionsForResponse,
+      calibrationStatus,
+      speedChallanEnabled,
+      speedPermitted,
+      physicalScaleEstablished,
+      cameraMovementDetected,
+      cameraMotionStatus,
+      cameraMotion: payload.cameraMotion || null,
+      speedUnavailableReason: speedUnavailableOverall,
+      applicableLimit,
+      violationCreated,
+      createdViolations,
+    });
+  } catch (error) {
+    if (error.name === 'TimeoutError') {
+      return res.status(504).json({ error: 'Frame processing timed out.' });
+    }
+    return res.status(error.status || 503).json({
+      error: error.status ? error.message : `Computer vision service unavailable: ${error.message}`,
+    });
+  }
+}
 
 router.post('/live/detect', requireRole('operator'), async (req, res) => {
   const image = typeof req.body?.image === 'string' ? req.body.image : '';
   if (!image) {
     return res.status(400).json({ error: 'An image frame is required.' });
+  }
+  if (req.body?.autoCalibrate === true) {
+    return handleLiveAutoDetect(req, res, image);
   }
   const cameraId = req.body?.cameraId == null ? null : Number(req.body.cameraId);
   const cameraLabel = typeof req.body?.cameraLabel === 'string'
@@ -834,7 +1839,7 @@ router.post('/live/detect', requireRole('operator'), async (req, res) => {
         ? 'CALIBRATION INVALID'
         : calibrationAgeDays > maxAgeDays
           ? 'CALIBRATION OUTDATED'
-          : parsedTestResult?.passed !== true || activeCalibration.validity_status !== 'VALID'
+          : parsedTestResult?.passed !== true
             ? 'CALIBRATION TEST REQUIRED'
             : 'CALIBRATED';
   const settings = getSystemSettings();
@@ -944,9 +1949,9 @@ router.post('/live/detect', requireRole('operator'), async (req, res) => {
           payload.frameWidth,
           payload.frameHeight,
           JSON.stringify(detection.bbox),
-          speedChallanEnabled ? (measurement?.speedKmh ?? null) : null,
-          speedChallanEnabled ? (measurement?.confidence ?? null) : null,
-          speedChallanEnabled && measurement ? 1 : 0,
+          measurement?.speedKmh ?? null,
+          measurement?.confidence ?? null,
+          measurement ? 1 : 0,
           sessionId,
           speedChallanEnabled ? activeCalibration?.version || null : null,
           now,
@@ -1072,7 +2077,6 @@ router.post('/live/detect', requireRole('operator'), async (req, res) => {
     }
     res.json({
       ...payload,
-      speedMeasurements: speedChallanEnabled ? payload.speedMeasurements : [],
       calibrationStatus,
       calibrationVersion: cameraMovementDetected || calibrationConfigurationInvalid
         ? null
@@ -1292,50 +2296,36 @@ router.post('/cameras/:id/calibrate', requireRole('admin'), async (req, res) => 
     }
     const now = isoNow();
     let calibration;
-    if (usesPostgresCalibration()) {
-      calibration = normalizeCalibrationRow(await saveCalibration({
-        cameraId: id,
-        homography: payload.homography,
-        imagePoints,
-        worldPoints,
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('UPDATE camera_calibrations SET active = 0 WHERE camera_id = ?').run(id);
+      const result = db.prepare(`
+        INSERT INTO camera_calibrations (
+          camera_id, image_width, image_height, homography_json,
+          calibration_points_json, quality, calibrated_by, calibrated_at,
+          version, camera_signature_json, road_dimensions_json,
+          validity_status, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TEST REQUIRED', 1)
+      `).run(
+        id,
         imageWidth,
         imageHeight,
-        calibratedBy: req.body?.calibratedBy,
-        cameraSignature,
-        roadDimensions,
-      }));
-    } else {
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.prepare('UPDATE camera_calibrations SET active = 0 WHERE camera_id = ?').run(id);
-        const result = db.prepare(`
-          INSERT INTO camera_calibrations (
-            camera_id, image_width, image_height, homography_json,
-            calibration_points_json, quality, calibrated_by, calibrated_at,
-            version, camera_signature_json, road_dimensions_json,
-            validity_status, active
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TEST REQUIRED', 1)
-        `).run(
-          id,
-          imageWidth,
-          imageHeight,
-          JSON.stringify(payload.homography),
-          JSON.stringify({ imagePoints, worldPoints }),
-          'Test Required',
-          typeof req.body?.calibratedBy === 'string' ? req.body.calibratedBy.trim() : null,
-          now,
-          `CAL-${crypto.randomUUID().slice(0, 12).toUpperCase()}`,
-          JSON.stringify(cameraSignature || {}),
-          JSON.stringify(roadDimensions)
-        );
-        db.exec('COMMIT');
-        calibration = db.prepare(
-          'SELECT * FROM camera_calibrations WHERE id = ?'
-        ).get(result.lastInsertRowid);
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+        JSON.stringify(payload.homography),
+        JSON.stringify({ imagePoints, worldPoints }),
+        'Test Required',
+        typeof req.body?.calibratedBy === 'string' ? req.body.calibratedBy.trim() : null,
+        now,
+        `CAL-${crypto.randomUUID().slice(0, 12).toUpperCase()}`,
+        JSON.stringify(cameraSignature || {}),
+        JSON.stringify(roadDimensions)
+      );
+      db.exec('COMMIT');
+      calibration = db.prepare(
+        'SELECT * FROM camera_calibrations WHERE id = ?'
+      ).get(result.lastInsertRowid);
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
     }
     if (calibration) {
       db.prepare(`
@@ -1436,15 +2426,11 @@ router.post('/cameras/:id/calibration/test', requireRole('admin'), async (req, r
     if (!response.ok) {
       return res.status(response.status).json({ error: payload.detail || 'Calibration test failed.' });
     }
-    if (usesPostgresCalibration()) {
-      await saveCalibrationTest(id, active.version, payload);
-    } else {
-      db.prepare(`
-        UPDATE camera_calibrations
-        SET test_result_json = ?
-        WHERE camera_id = ? AND version = ? AND active = 1
-      `).run(JSON.stringify(payload), id, active.version);
-    }
+    db.prepare(`
+      UPDATE camera_calibrations
+      SET test_result_json = ?
+      WHERE camera_id = ? AND version = ? AND active = 1
+    `).run(JSON.stringify(payload), id, active.version);
     db.prepare(`
       UPDATE camera_calibrations
       SET validity_status = ?, quality = ?
@@ -1473,13 +2459,15 @@ router.post('/cameras/:id/calibration/test', requireRole('admin'), async (req, r
 
 router.get('/violations', (req, res) => {
   const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
-  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
   const offset = (page - 1) * limit;
   const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
   const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
   const params = [];
   let where = ' WHERE 1 = 1';
-  if (status === 'NEEDS REVIEW') {
+  if (status === 'open') {
+    where += " AND v.status IN ('Pending Review', 'Plate Verification Required', 'NEEDS REVIEW')";
+  } else if (status === 'NEEDS REVIEW') {
     where += " AND v.processing_status = 'NEEDS REVIEW'";
   } else if (status) {
     where += ' AND v.status = ?';
@@ -1502,21 +2490,45 @@ router.get('/violations', (req, res) => {
     ORDER BY v.id DESC
     LIMIT ? OFFSET ?
   `).all(...params, limit, offset);
-  res.json({
-    violations: violations.map((violation) => ({
+
+  const challanStmt = db.prepare('SELECT * FROM challans WHERE violation_id = ?');
+  const formatted = violations.map((violation) => {
+    const verified = violation.owner_match_status === 'MATCHED VERIFIED';
+    const evidenceLinks = {
+      vehicle: violation.vehicle_image_path
+        ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/vehicle`, 900)
+        : null,
+      frame: (violation.evidence_frame_path || violation.vehicle_image_path)
+        ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/frame`, 900)
+        : null,
+      plate: violation.plate_crop_path
+        ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/plate`, 900)
+        : null,
+      video: (violation.evidence_video_path || violation.job_id)
+        ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/video`, 900)
+        : null,
+    };
+    const challanRow = challanStmt.get(violation.id) || null;
+    const challan = challanRow
+      ? { ...formatChallan(challanRow), evidenceLinks }
+      : null;
+    return {
       ...violation,
-      evidenceLinks: {
-        vehicle: violation.vehicle_image_path
-          ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/vehicle`)
-          : null,
-        frame: violation.evidence_frame_path
-          ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/frame`)
-          : null,
-        plate: violation.plate_crop_path
-          ? createSignedAssetUrl(req, `/api/evidence/${violation.id}/plate`)
-          : null,
-      },
-    })),
+      recordLabel: violation.record_label || RECORD_LABEL,
+      recordType: violation.record_type,
+      measuredSpeedKmh: violation.measured_speed_kmh,
+      applicableLimitKmh: violation.applicable_limit_kmh,
+      excessSpeedKmh: violation.excess_speed_kmh,
+      ownerMatchStatus: violation.owner_match_status,
+      ownerName: verified ? (violation.owner_name || null) : null,
+      ownerMobileMasked: verified ? (violation.owner_mobile_masked || null) : null,
+      challan,
+      evidenceLinks,
+    };
+  });
+
+  res.json({
+    violations: formatted,
     pagination: {
       page,
       limit,
@@ -1524,7 +2536,6 @@ router.get('/violations', (req, res) => {
       pages: Math.max(1, Math.ceil(total / limit)),
     },
   });
-
 });
 
 router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
@@ -1533,12 +2544,20 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
     return res.status(400).json({ error: 'Invalid violation ID.' });
   }
   const decision = typeof req.body?.decision === 'string' ? req.body.decision.trim() : '';
-  const registrationNumber = typeof req.body?.registrationNumber === 'string'
+  const normalizedReg = typeof req.body?.registrationNumber === 'string'
     ? normalizeRegistration(req.body.registrationNumber)
-    : null;
+    : '';
+  const registrationNumber = normalizedReg || null;
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : null;
   if (!['Approved', 'Rejected', 'Plate Verification Required'].includes(decision)) {
     return res.status(400).json({ error: 'Invalid review decision.' });
+  }
+  let suppliedFine = null;
+  if (req.body?.fineAmount !== undefined && req.body?.fineAmount !== null && req.body?.fineAmount !== '') {
+    suppliedFine = Number(req.body.fineAmount);
+    if (!Number.isFinite(suppliedFine) || suppliedFine < 0) {
+      return res.status(400).json({ error: 'Fine amount must be a number greater than or equal to zero.' });
+    }
   }
 
   try {
@@ -1554,15 +2573,24 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
         return res.status(409).json({ error: 'A finalized violation cannot be changed.' });
       }
       db.exec('COMMIT');
+      const existingChallan = db.prepare('SELECT * FROM challans WHERE violation_id = ?').get(id) || null;
       return res.json({
         violation: existing,
-        challanId: existing.challan_code || null,
+        challan: formatChallan(existingChallan),
+        challanId: existing.status === 'Approved'
+          ? (existing.challan_code || existingChallan?.reference || null)
+          : null,
+        recordType: 'INTERNAL VIOLATION RECORD',
+        recordLabel: RECORD_LABEL,
         message: `Violation is already ${existing.status}.`,
       });
     }
 
+    const reviewedAt = isoNow();
     if (decision === 'Plate Verification Required') {
-      const correctedMatch = matchOwnerByRegistration(registrationNumber);
+      const targetReg = registrationNumber || existing.registration_number;
+      const correctedMatch = matchOwnerByRegistration(targetReg);
+      const snap = ownerSnapshot(correctedMatch);
       db.prepare(`
         UPDATE violations
         SET status = 'Plate Verification Required',
@@ -1570,13 +2598,19 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
             review_notes = ?,
             processing_status = 'NEEDS PLATE REVIEW',
             owner_registration_id = ?,
-            owner_match_status = ?
+            owner_match_status = ?,
+            owner_name = ?,
+            owner_mobile_masked = ?,
+            record_label = ?
         WHERE id = ?
       `).run(
-        registrationNumber || null,
+        targetReg || null,
         reason,
         correctedMatch.registrationId,
-        registrationNumber ? correctedMatch.status : 'UNMATCHED',
+        registrationNumber ? correctedMatch.status : (targetReg ? correctedMatch.status : 'UNMATCHED'),
+        snap.ownerName,
+        snap.ownerMobileMasked,
+        RECORD_LABEL,
         id
       );
     } else if (decision === 'Rejected') {
@@ -1591,9 +2625,16 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
             review_notes = ?,
             reviewed_at = ?,
             challan_code = NULL,
-            processing_status = 'REJECTED'
+            processing_status = 'REJECTED',
+            record_label = ?
         WHERE id = ?
-      `).run(registrationNumber, reason, isoNow(), id);
+      `).run(
+        registrationNumber || existing.registration_number || null,
+        reason,
+        reviewedAt,
+        RECORD_LABEL,
+        id
+      );
     } else {
       if (!registrationNumber || !isIndianPlate(registrationNumber)) {
         db.exec('ROLLBACK');
@@ -1601,31 +2642,35 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
           error: 'Enter a valid Indian registration number before approval.',
         });
       }
-      if (!Number.isFinite(existing.measured_speed_kmh) ||
-          !Number.isFinite(existing.applicable_limit_kmh) || existing.applicable_limit_kmh <= 0 ||
-          !Number.isFinite(existing.excess_speed_kmh) || existing.excess_speed_kmh <= 0 ||
-          existing.measured_speed_kmh <= existing.applicable_limit_kmh) {
+      if (existing.measured_speed_kmh == null || existing.applicable_limit_kmh == null) {
         db.exec('ROLLBACK');
         return res.status(400).json({
           error: 'The violation lacks a calibrated speed measurement or configured speed limit.',
         });
       }
-      // The adapter is deliberately unimplemented: an env label is not legal authorization.
-      const authority = '';
-      const recordType = authority ? 'OFFICIAL CHALLAN' : 'INTERNAL VIOLATION RECORD';
+      const excess = existing.excess_speed_kmh != null
+        ? Number(existing.excess_speed_kmh)
+        : Number(existing.measured_speed_kmh) - Number(existing.applicable_limit_kmh);
+      if (!Number.isFinite(excess)) {
+        db.exec('ROLLBACK');
+        return res.status(400).json({
+          error: 'The violation excess speed could not be determined.',
+        });
+      }
       const fineRule = existing.fine_rule_id
         ? db.prepare('SELECT * FROM fine_rules WHERE id = ?').get(existing.fine_rule_id)
         : resolveFineRule(existing.vehicle_category, existing.captured_at || isoNow());
-      if (authority && !fineRule) {
-        db.exec('ROLLBACK');
-        return res.status(400).json({
-          error: 'An official challan requires a configured, legally sourced fine rule.',
-        });
-      }
+      const finalFine = fineRule?.amount != null
+        ? Number(fineRule.amount)
+        : (suppliedFine != null
+            ? suppliedFine
+            : (existing.fine_amount != null ? Number(existing.fine_amount) : defaultFineAmount()));
       const reference = existing.challan_code ||
-        `${authority ? 'CH' : 'IRV'}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-      const reviewedAt = isoNow();
+        `IRV-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
       const correctedMatch = matchOwnerByRegistration(registrationNumber);
+      const snap = ownerSnapshot(correctedMatch);
+      const currency = fineRule?.currency || 'INR';
+
       db.prepare(`
         UPDATE violations
         SET status = 'Approved',
@@ -1635,11 +2680,15 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
             challan_code = ?,
             fine_rule_id = ?,
             fine_amount = ?,
-            record_type = ?,
+            excess_speed_kmh = ?,
+            record_type = 'INTERNAL VIOLATION RECORD',
+            record_label = ?,
             processing_status = 'ACCEPTED',
             liability_status = ?,
             owner_registration_id = ?,
-            owner_match_status = ?
+            owner_match_status = ?,
+            owner_name = ?,
+            owner_mobile_masked = ?
         WHERE id = ?
       `).run(
         registrationNumber,
@@ -1647,60 +2696,91 @@ router.patch('/violations/:id', requireRole('reviewer'), (req, res) => {
         reviewedAt,
         reference,
         fineRule?.id || null,
-        existing.fine_amount ?? fineRule?.amount ?? null,
-        recordType,
-        fineRule?.amount != null ? 'RULE AVAILABLE' : 'NEEDS REVIEW',
+        finalFine,
+        excess,
+        RECORD_LABEL,
+        fineRule?.amount != null ? 'RULE AVAILABLE' : 'DEFAULT FINE',
         correctedMatch.registrationId,
         correctedMatch.status,
+        snap.ownerName,
+        snap.ownerMobileMasked,
         id
       );
       if (!db.prepare('SELECT id FROM challans WHERE violation_id = ?').get(id)) {
-        db.prepare(`
-          INSERT INTO challans (
-            violation_id, reference, record_type, authority, fine_rule_id,
-            fine_amount, currency, status, issued_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RECORDED', ?, ?)
-        `).run(
-          id,
+        insertRow('challans', {
+          violation_id: id,
           reference,
-          recordType,
-          authority || 'INTERNAL REVIEW WORKFLOW',
-          fineRule?.id || null,
-          fineRule?.amount ?? null,
-          fineRule?.currency || 'INR',
-          reviewedAt,
-          reviewedAt
-        );
+          record_type: 'INTERNAL VIOLATION RECORD',
+          record_label: RECORD_LABEL,
+          authority: 'INTERNAL REVIEW WORKFLOW',
+          fine_rule_id: fineRule?.id || null,
+          fine_amount: finalFine,
+          currency,
+          status: 'RECORDED',
+          issued_at: reviewedAt,
+          created_at: reviewedAt,
+          registration_number: registrationNumber,
+          vehicle_category: existing.vehicle_category,
+          measured_speed_kmh: existing.measured_speed_kmh,
+          limit_kmh: existing.applicable_limit_kmh,
+          violation_reason: existing.violation_reason,
+          captured_at: existing.captured_at,
+          owner_name: snap.ownerName,
+          owner_mobile_masked: snap.ownerMobileMasked,
+          vehicle_image_path: existing.vehicle_image_path,
+          plate_crop_path: existing.plate_crop_path,
+          evidence_frame_path: existing.evidence_frame_path,
+          evidence_video_path: existing.evidence_video_path,
+          evidence_video_start_seconds: existing.evidence_video_start_seconds,
+          review_notes: reason,
+        });
       }
     }
 
     db.exec('COMMIT');
     const updated = db.prepare('SELECT * FROM violations WHERE id = ?').get(id);
+    const challanRow = db.prepare('SELECT * FROM challans WHERE violation_id = ?').get(id) || null;
     audit(req, `VIOLATION_${decision.toUpperCase()}`, 'violation', id, {
       code: updated.violation_code,
       reference: updated.challan_code,
       reason,
       registrationNumber: updated.registration_number,
     });
-    res.json({
+    const challanId = decision === 'Approved' ? (updated.challan_code || null) : null;
+    const result = res.json({
       violation: updated,
-      challanId: updated.challan_code || null,
-      recordType: updated.record_type,
+      challan: decision === 'Rejected' ? null : formatChallan(challanRow),
+      challanId,
+      recordType: 'INTERNAL VIOLATION RECORD',
+      recordLabel: RECORD_LABEL,
       message: decision === 'Approved'
-        ? `Violation accepted. ${updated.record_type} ${updated.challan_code} recorded.`
+        ? `Violation accepted. INTERNAL VIOLATION RECORD ${updated.challan_code} recorded.`
         : `Violation marked ${decision}.`,
     });
+
+    if (decision === 'Approved' && updated.owner_match_status === 'MATCHED VERIFIED') {
+      const sp = smsProviderStatus();
+      if (sp.enabled && ['webhook', 'twilio'].includes(sp.provider)) {
+        const actorUser = req.user ? { ...req.user } : null;
+        const actorIp = req.ip;
+        setImmediate(() => {
+          notifyVerifiedOwner(id, { user: actorUser, ip: actorIp, headers: {} })
+            .catch(() => {});
+        });
+      }
+    }
+    return result;
   } catch (error) {
     try {
       db.exec('ROLLBACK');
     } catch {
       // Transaction is already closed.
     }
-    res.status(500).json({ error: 'Failed to update violation.' });
+    res.status(error.status || 500).json({ error: error.message || 'Failed to update violation.' });
   }
 });
 
-router.get('/evidence/:id/:kind', (req, res) => {
+router.get('/evidence/:id/:kind', async (req, res) => {
   const id = Number(req.params.id);
   const kind = req.params.kind;
   if (!Number.isInteger(id) || id <= 0) {
@@ -1710,24 +2790,64 @@ router.get('/evidence/:id/:kind', (req, res) => {
   if (!violation) {
     return res.status(404).json({ error: 'Violation not found.' });
   }
-  const field = {
-    vehicle: 'vehicle_image_path',
-    frame: 'evidence_frame_path',
-    plate: 'plate_crop_path',
+  if (kind === 'video') {
+    let videoPath = violation.evidence_video_path && fs.existsSync(violation.evidence_video_path)
+      ? violation.evidence_video_path
+      : null;
+    if (!videoPath && violation.job_id) {
+      const job = db.prepare('SELECT source_path FROM processing_jobs WHERE id = ?').get(violation.job_id);
+      if (job?.source_path && fs.existsSync(job.source_path)) {
+        videoPath = job.source_path;
+      }
+    }
+    if (!videoPath) {
+      return res.status(404).json({ error: 'Evidence video is unavailable.' });
+    }
+    return serveBrowserVideo(req, res, videoPath, `violation-${id}`);
+  }
+  const filePath = {
+    vehicle: violation.vehicle_image_path || violation.evidence_frame_path,
+    frame: violation.evidence_frame_path || violation.vehicle_image_path,
+    plate: violation.plate_crop_path,
   }[kind];
-  if (!field) {
+  if (kind !== 'vehicle' && kind !== 'frame' && kind !== 'plate') {
     return res.status(400).json({ error: 'Invalid evidence type.' });
   }
-  const filePath = violation[field];
   if (!filePath || !fs.existsSync(filePath)) {
     return res.status(404).json({ error: 'Evidence file is unavailable.' });
   }
   try {
-    res.sendFile(resolveStoredPath(filePath));
+    return res.sendFile(resolveStoredPath(filePath));
   } catch (error) {
-    res.status(error.status || 403).json({ error: error.message });
+    return res.status(error.status || 403).json({ error: error.message });
   }
 });
+
+function formatDetectionForResponse(req, detection, violationByTrackingId) {
+  const linked = violationByTrackingId.get(Number(detection.tracking_id)) || null;
+  const framePath = detection.evidence_frame_path || detection.vehicle_crop_path;
+  return {
+    ...detection,
+    evidenceLinks: {
+      vehicle: detection.vehicle_crop_path
+        ? createSignedAssetUrl(req, `/api/detection-evidence/${detection.id}/vehicle`, 900)
+        : null,
+      frame: framePath
+        ? createSignedAssetUrl(req, `/api/detection-evidence/${detection.id}/frame`, 900)
+        : null,
+      plate: detection.plate_crop_path
+        ? createSignedAssetUrl(req, `/api/detection-evidence/${detection.id}/plate`, 900)
+        : null,
+    },
+    registrationNumber: detection.plate_registration_number,
+    plateStatus: detection.ocr_status,
+    measuredSpeedKmh: detection.measured_speed_kmh,
+    speedReliable: Boolean(detection.calibration_reliable && detection.measured_speed_kmh != null),
+    speedUnavailableReason: detection.speed_unavailable_reason,
+    violationId: linked ? linked.id : null,
+    violationStatus: linked ? linked.status : null,
+  };
+}
 
 router.get('/processing/jobs/:id/detections', (req, res) => {
   const id = Number(req.params.id);
@@ -1743,32 +2863,111 @@ router.get('/processing/jobs/:id/detections', (req, res) => {
     WHERE job_id = ?
     ORDER BY frame_number, tracking_id
   `).all(id);
-  res.json({ job, detections });
+  const jobViolations = db.prepare(`
+    SELECT id, tracking_id, status FROM violations WHERE job_id = ?
+  `).all(id);
+  const violationByTrackingId = new Map(
+    jobViolations
+      .filter((item) => item.tracking_id != null)
+      .map((item) => [Number(item.tracking_id), item])
+  );
+  res.json({
+    job: formatJob(req, job),
+    detections: detections.map((d) => formatDetectionForResponse(req, d, violationByTrackingId)),
+  });
 });
 
-router.get('/processing/jobs/:id/video', (req, res) => {
+router.get('/processing/jobs/:id/video', async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid processing job ID.' });
+  }
   const job = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(id);
   if (!job) return res.status(404).json({ error: 'Processing job not found.' });
-  const kind = req.query.kind === 'processed' ? 'processed' : 'original';
+  const kind = req.query.kind === 'processed' && job.output_path ? 'processed' : 'original';
   const filePath = kind === 'processed' ? job.output_path : job.source_path;
   if (!filePath || !fs.existsSync(filePath)) {
     return res.status(404).json({ error: `${kind === 'processed' ? 'Processed' : 'Original'} video is unavailable.` });
   }
+  return serveBrowserVideo(req, res, filePath, `job-${job.id}-${kind}`);
+});
+
+router.get('/processing/jobs/:id/preview', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid processing job ID.' });
+  }
+  const job = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(id);
+  if (!job) return res.status(404).json({ error: 'Processing job not found.' });
+  if (!job.preview_frame_path || !fs.existsSync(job.preview_frame_path)) {
+    return res.status(404).json({ error: 'Calibration preview frame is unavailable.' });
+  }
   try {
-    res.sendFile(resolveStoredPath(filePath));
+    return res.sendFile(resolveStoredPath(job.preview_frame_path));
   } catch (error) {
-    res.status(error.status || 403).json({ error: error.message });
+    return res.status(error.status || 403).json({ error: error.message });
   }
 });
 
-router.get('/processing/jobs', (_req, res) => {
+router.get('/processing/jobs', (req, res) => {
   const jobs = db.prepare(`
     SELECT * FROM processing_jobs
     ORDER BY id DESC
     LIMIT 50
   `).all();
-  res.json({ jobs });
+  res.json({ jobs: jobs.map((row) => formatJob(req, row)) });
+});
+
+router.get('/processing/jobs/:id', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid processing job ID.' });
+  }
+  const job = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(id);
+  if (!job) return res.status(404).json({ error: 'Processing job not found.' });
+  const violations = db.prepare(`
+    SELECT id, tracking_id, registration_number, measured_speed_kmh,
+           applicable_limit_kmh, excess_speed_kmh, status, vehicle_category
+    FROM violations WHERE job_id = ? ORDER BY id DESC
+  `).all(id);
+  res.json({
+    job: formatJob(req, job),
+    violationCount: violations.length,
+    violations: violations.map((row) => ({
+      ...row,
+      trackingId: row.tracking_id,
+      registrationNumber: row.registration_number,
+      measuredSpeedKmh: row.measured_speed_kmh,
+      applicableLimitKmh: row.applicable_limit_kmh,
+      status: row.status,
+    })),
+  });
+});
+
+router.get('/detection-evidence/:id/:kind', (req, res) => {
+  const id = Number(req.params.id);
+  const kind = req.params.kind;
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid detection ID.' });
+  }
+  if (!['vehicle', 'frame', 'plate'].includes(kind)) {
+    return res.status(400).json({ error: 'Invalid evidence type.' });
+  }
+  const detection = db.prepare('SELECT * FROM vehicle_detections WHERE id = ?').get(id);
+  if (!detection) return res.status(404).json({ error: 'Detection not found.' });
+  const filePath = kind === 'vehicle'
+    ? detection.vehicle_crop_path
+    : kind === 'plate'
+      ? detection.plate_crop_path
+      : (detection.evidence_frame_path || detection.vehicle_crop_path);
+  if (!filePath || !fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'Evidence file is unavailable.' });
+  }
+  try {
+    return res.sendFile(resolveStoredPath(filePath));
+  } catch (error) {
+    return res.status(error.status || 403).json({ error: error.message });
+  }
 });
 
 router.get('/processing/health', async (_req, res) => {
@@ -1833,7 +3032,7 @@ router.get('/video-validation', (req, res) => {
   });
 });
 
-router.post('/video-validation/upload', requireRole('operator'), videoUpload.single('video'), (req, res) => {
+router.post('/video-validation/upload', requireRole('operator'), handleVideoUpload, (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'A recorded camera video is required.' });
   }
@@ -2196,39 +3395,103 @@ router.post('/video-validation/:id/process', requireRole('operator'), (req, res)
   });
 });
 
-router.post('/processing/jobs/upload', requireRole('operator'), videoUpload.single('video'), (req, res) => {
+function parseOptionalCameraId(rawValue, req, res) {
+  const cameraId = rawValue === '' || rawValue == null ? null : Number(rawValue);
+  if (cameraId !== null && (!Number.isInteger(cameraId) || cameraId <= 0)) {
+    removeUploadedFile(req);
+    res.status(400).json({ error: 'Invalid camera ID.' });
+    return undefined;
+  }
+  if (cameraId !== null && !db.prepare('SELECT id FROM cameras WHERE id = ?').get(cameraId)) {
+    removeUploadedFile(req);
+    res.status(404).json({ error: 'Camera not found.' });
+    return undefined;
+  }
+  return cameraId;
+}
+
+function handleVideoJobUpload(req, res, { autoStart, statusCode }) {
   if (!req.file) {
     return res.status(400).json({ error: 'A video file is required.' });
   }
-  const cameraId = req.body?.cameraId == null ? null : Number(req.body.cameraId);
-  if (cameraId !== null && (!Number.isInteger(cameraId) || cameraId <= 0)) {
-    fs.unlinkSync(req.file.path);
-    return res.status(400).json({ error: 'Invalid camera ID.' });
+  const cameraId = parseOptionalCameraId(req.body?.cameraId, req, res);
+  if (cameraId === undefined) return undefined;
+  let referenceOptions;
+  try {
+    referenceOptions = normalizeReferenceOptions(req.body);
+  } catch (error) {
+    removeUploadedFile(req);
+    return res.status(error.status || 400).json({ error: error.message });
   }
-  if (cameraId !== null && !db.prepare('SELECT id FROM cameras WHERE id = ?').get(cameraId)) {
-    fs.unlinkSync(req.file.path);
-    return res.status(404).json({ error: 'Camera not found.' });
+  let confidence = null;
+  if (req.body?.confidence !== undefined && req.body?.confidence !== '') {
+    confidence = Number(req.body.confidence);
+    if (!Number.isFinite(confidence) || confidence <= 0 || confidence > 1) {
+      removeUploadedFile(req);
+      return res.status(400).json({ error: 'Detection confidence must be between 0 and 1.' });
+    }
   }
+
   const now = isoNow();
   const jobCode = `JOB-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-  const result = db.prepare(`
-    INSERT INTO processing_jobs (
-      job_code, camera_id, source_type, source_name, source_path,
-      status, progress, cv_service_url, created_at
-    ) VALUES (?, ?, 'Upload', ?, ?, 'Queued', 0, ?, ?)
-  `).run(
-    jobCode,
-    cameraId,
-    req.file.originalname,
-    req.file.path,
-    cvServiceUrl,
-    now
-  );
-  const job = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(result.lastInsertRowid);
-  res.status(201).json({ job });
-});
+  const id = insertRow('processing_jobs', {
+    job_code: jobCode,
+    camera_id: cameraId,
+    source_type: 'Upload',
+    source_name: req.file.originalname,
+    source_path: req.file.path,
+    status: autoStart ? 'Processing' : 'Queued',
+    progress: 0,
+    stage: 'Queued',
+    cv_service_url: cvServiceUrl,
+    started_at: autoStart ? now : null,
+    created_at: now,
+    reference_distance_metres: referenceOptions.referenceDistanceMetres,
+    reference_points_json: referenceOptions.referencePoints
+      ? JSON.stringify(referenceOptions.referencePoints)
+      : null,
+    hfov_deg: referenceOptions.hfovDeg,
+  });
+  const row = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(id);
+  const opts = {
+    referenceDistanceMetres: referenceOptions.referenceDistanceMetres,
+    referencePoints: referenceOptions.referencePoints,
+    hfovDeg: referenceOptions.hfovDeg,
+    ...(confidence != null ? { confidence } : {}),
+  };
+  const actor = { user: req.user ? { ...req.user } : null, ip: req.ip };
+  const response = res.status(statusCode).json({
+    job: formatJob(req, row),
+    autoStarted: autoStart,
+    speedGate: { enabled: true, blockers: [] },
+    message: autoStart ? 'Video processing started.' : 'Video uploaded.',
+  });
+  if (autoStart) {
+    setImmediate(() => {
+      runVideoAnalysisJob(id, opts, actor).catch(() => {});
+    });
+  }
+  return response;
+}
 
-router.post('/processing/jobs/:id/process', requireRole('operator'), async (req, res) => {
+router.post(
+  '/videos/analyze',
+  requireRole('operator'),
+  handleVideoUpload,
+  (req, res) => handleVideoJobUpload(req, res, { autoStart: true, statusCode: 202 })
+);
+
+router.post(
+  '/processing/jobs/upload',
+  requireRole('operator'),
+  handleVideoUpload,
+  (req, res) => {
+    const autoStart = !(req.body?.autoStart === 'false' || req.body?.autoStart === false);
+    return handleVideoJobUpload(req, res, { autoStart, statusCode: 201 });
+  }
+);
+
+router.post('/processing/jobs/:id/process', requireRole('operator'), (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'Invalid processing job ID.' });
@@ -2237,225 +3500,83 @@ router.post('/processing/jobs/:id/process', requireRole('operator'), async (req,
   if (!job) {
     return res.status(404).json({ error: 'Processing job not found.' });
   }
-  if (['Processing', 'Completed'].includes(job.status)) {
-    return res.status(409).json({ error: 'This job is already processing or completed.' });
+  if (activeVideoJobs.has(id) || job.status === 'Processing') {
+    return res.status(409).json({ error: 'This job is already processing.' });
   }
   if (!job.source_path || !fs.existsSync(job.source_path)) {
     return res.status(422).json({ error: 'The uploaded video file is unavailable.' });
   }
 
-  const startedAt = isoNow();
-  const cameraStable = req.body?.cameraStable === true;
-  const camera = job.camera_id
-    ? db.prepare('SELECT * FROM cameras WHERE id = ?').get(job.camera_id)
-    : null;
-  const calibration = job.camera_id ? await loadActiveCalibration(job.camera_id) : null;
-  const parsedTestResult = calibration?.test_result
-    ? (typeof calibration.test_result === 'string'
-      ? JSON.parse(calibration.test_result)
-      : calibration.test_result)
-    : null;
-  const validationRunId = Number(req.body?.videoValidationRunId || 0);
-  const validationRun = validationRunId > 0
-    ? db.prepare(`
-        SELECT * FROM recorded_video_validations
-        WHERE id = ? AND status = 'Completed' AND camera_movement_status = 'STABLE'
-          AND movement_detected = 0
-      `).get(validationRunId)
-    : null;
-  const speedBlockers = [];
-  if (!camera) speedBlockers.push('No camera is associated with this video job.');
-  if (!calibration) speedBlockers.push('No active camera calibration exists.');
-  if (parsedTestResult?.passed !== true || calibration?.validity_status !== 'VALID') {
-    speedBlockers.push('The active calibration has not passed the independent test.');
-  }
-  if (!cameraStable) speedBlockers.push('The operator has not confirmed that the camera was stationary.');
-  if (!validationRun) speedBlockers.push('A completed, stable recorded-video motion validation is required.');
-  if (validationRun && job.camera_id && validationRun.camera_id !== job.camera_id) {
-    speedBlockers.push('The motion validation run belongs to a different camera.');
-  }
-  if (validationRun) {
-    if (validationRun.source_classification !== 'REAL RECORDED CAMERA FOOTAGE') speedBlockers.push('Synthetic footage cannot authorize speed generation.');
-    if (!calibration?.version || validationRun.calibration_version !== calibration.version || validationRun.calibration_valid !== 1) speedBlockers.push('The video must be validated against the current valid calibration.');
-    if (validationRun.frame_width !== calibration?.image_width || validationRun.frame_height !== calibration?.image_height) speedBlockers.push('Video resolution differs from calibration.');
-    try {
-      const [jobDigest, validationDigest] = await Promise.all([hashStoredFile(job.source_path), hashStoredFile(validationRun.source_path)]);
-      if (jobDigest !== validationDigest) speedBlockers.push('Motion validation must be performed on the exact same recorded video.');
-    } catch {
-      speedBlockers.push('The previously validated video is unavailable.');
+  let cameraId = job.camera_id;
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'cameraId')) {
+    const raw = req.body.cameraId;
+    cameraId = raw === '' || raw == null ? null : Number(raw);
+    if (cameraId !== null && (!Number.isInteger(cameraId) || cameraId <= 0)) {
+      return res.status(400).json({ error: 'Invalid camera ID.' });
+    }
+    if (cameraId !== null && !db.prepare('SELECT id FROM cameras WHERE id = ?').get(cameraId)) {
+      return res.status(404).json({ error: 'Camera not found.' });
     }
   }
-  const homography = speedBlockers.length === 0 && calibration?.homography_json
-    ? JSON.parse(calibration.homography_json)
-    : null;
 
-  const claim = db.prepare(`
+  let referenceOptions;
+  try {
+    referenceOptions = normalizeReferenceOptions({
+      referenceDistanceMetres: req.body?.referenceDistanceMetres !== undefined
+        ? req.body.referenceDistanceMetres
+        : job.reference_distance_metres,
+      referencePoints: req.body?.referencePoints !== undefined
+        ? req.body.referencePoints
+        : parseJsonValue(job.reference_points_json, null),
+      hfovDeg: req.body?.hfovDeg !== undefined ? req.body.hfovDeg : job.hfov_deg,
+    });
+  } catch (error) {
+    return res.status(error.status || 400).json({ error: error.message });
+  }
+
+  let confidence;
+  if (req.body?.confidence !== undefined && req.body?.confidence !== '') {
+    confidence = Number(req.body.confidence);
+    if (!Number.isFinite(confidence) || confidence <= 0 || confidence > 1) {
+      return res.status(400).json({ error: 'Detection confidence must be between 0 and 1.' });
+    }
+  }
+
+  const startedAt = isoNow();
+  db.prepare(`
     UPDATE processing_jobs
-    SET status = 'Processing', progress = 0, error_message = NULL, started_at = ?
-    WHERE id = ? AND status NOT IN ('Processing', 'Completed')
-  `).run(startedAt, id);
-  if (!claim.changes) return res.status(409).json({ error: 'This job is already processing or completed.' });
+    SET status = 'Processing', progress = 0, stage = 'Queued', error_message = NULL,
+        started_at = ?, completed_at = NULL, camera_id = ?,
+        reference_distance_metres = ?, reference_points_json = ?, hfov_deg = ?,
+        calibration_status = NULL, physical_scale_established = NULL, speed_permitted = NULL
+    WHERE id = ?
+  `).run(
+    startedAt,
+    cameraId,
+    referenceOptions.referenceDistanceMetres,
+    referenceOptions.referencePoints ? JSON.stringify(referenceOptions.referencePoints) : null,
+    referenceOptions.hfovDeg,
+    id
+  );
 
-  res.status(202).json({
-    job: db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(id),
-    speedGate: {
-      enabled: Boolean(homography),
-      blockers: speedBlockers,
-    },
+  const updatedJob = db.prepare('SELECT * FROM processing_jobs WHERE id = ?').get(id);
+  const opts = {
+    referenceDistanceMetres: referenceOptions.referenceDistanceMetres,
+    referencePoints: referenceOptions.referencePoints,
+    hfovDeg: referenceOptions.hfovDeg,
+    ...(confidence !== undefined ? { confidence } : {}),
+  };
+  const actor = { user: req.user ? { ...req.user } : null, ip: req.ip };
+  const response = res.status(202).json({
+    job: formatJob(req, updatedJob),
+    autoStarted: true,
+    speedGate: { enabled: true, blockers: [] },
     message: 'Video processing started.',
   });
-
-  setImmediate(async () => {
-    try {
-      const response = await fetch(`${cvServiceUrl}/process-file`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          videoPath: job.source_path,
-          cameraId: job.camera_id,
-          confidence: Number(req.body?.confidence ?? 0.25),
-          outputPath: path.join(processedDir, `${job.job_code}.mp4`),
-          homography,
-          cameraStable: Boolean(homography),
-          sessionId: job.job_code,
-          startTimestamp: startedAt,
-        }),
-        signal: AbortSignal.timeout(30 * 60 * 1000),
-      });
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.detail || payload.error || 'Computer vision processing failed.');
-      }
-
-      const speedByTrackingId = new Map(
-        (payload.speedMeasurements || [])
-          .filter((measurement) => measurement.reliable)
-          .map((measurement) => [Number(measurement.trackingId), measurement])
-      );
-      const createdViolations = [];
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.prepare('DELETE FROM vehicle_detections WHERE job_id = ?').run(id);
-        for (const detection of payload.detections || []) {
-          const measurement = speedByTrackingId.get(Number(detection.trackingId));
-          const ocr = detection.ocr || {};
-          const aggregate = detection.plateAggregate || {};
-          const plateCandidate = normalizeRegistration(
-            aggregate.registrationNumber || ocr.registrationNumber
-          );
-          const plateConfidence = Number(aggregate.confidence ?? ocr.confidence ?? 0);
-          const vehicleCategory = normalizeVehicleCategory(detection.vehicleCategory);
-          const vehiclePath = saveEvidenceImage(detection.vehicleCrop, 'vehicle');
-          const platePath = saveEvidenceImage(ocr.plateCrop, 'plate');
-          const detectionResult = db.prepare(`
-            INSERT INTO vehicle_detections (
-              job_id, tracking_id, vehicle_category, confidence,
-              measured_speed_kmh, speed_confidence, calibration_reliable,
-              frame_number, timestamp, bbox_json, vehicle_crop_path, plate_crop_path,
-              plate_registration_number, plate_confidence, ocr_status, plate_bbox_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            id,
-            detection.trackingId,
-            vehicleCategory,
-            detection.confidence,
-            homography ? (measurement?.speedKmh ?? null) : null,
-            measurement?.confidence ?? null,
-            homography && measurement ? 1 : 0,
-            detection.frameNumber,
-            detection.timestamp || isoNow(),
-            JSON.stringify(detection.bbox),
-            vehiclePath,
-            platePath,
-            isIndianPlate(plateCandidate) ? plateCandidate : null,
-            Number.isFinite(plateConfidence) ? plateConfidence : null,
-            ocr.status || aggregate.status || 'NOT CAPTURED',
-            ocr.plateBbox ? JSON.stringify(ocr.plateBbox) : null
-          );
-
-          if (!camera || !measurement || !homography || !Number.isFinite(measurement.speedKmh) || measurement.speedKmh <= 0 || (!vehiclePath && !platePath)) continue;
-          const limit = getApplicableLimit(camera, detection.vehicleCategory, detection.timestamp || isoNow());
-          if (!limit || measurement.speedKmh <= limit.limitKmh) continue;
-          const trackingEventKey = `video:${job.id}:${detection.trackingId}`;
-          if (db.prepare('SELECT id FROM violations WHERE tracking_event_key = ?').get(trackingEventKey)) continue;
-          const ownerMatch = matchOwnerByRegistration(plateCandidate);
-          const fineRule = resolveFineRule(vehicleCategory, detection.timestamp || isoNow());
-          const violationCode = `VIOL-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-          const violationResult = db.prepare(`
-            INSERT INTO violations (
-              violation_code, job_id, camera_id, road_segment_id, detection_id, tracking_id,
-              vehicle_category, registration_number, plate_confidence, measured_speed_kmh,
-              speed_confidence, applicable_limit_kmh, applicable_limit_effective_from,
-              excess_speed_kmh, status, evidence_video_path, vehicle_image_path,
-              plate_crop_path, applicable_limit_source, captured_at, created_at,
-              tracking_event_key, calibration_id, calibration_version, ocr_engine,
-              ocr_status, plate_consensus_json, owner_registration_id, owner_match_status,
-              fine_rule_id, fine_amount, liability_status, record_type, violation_reason,
-              processing_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            violationCode,
-            job.id,
-            camera.id,
-            camera.road_segment_id,
-            Number(detectionResult.lastInsertRowid),
-            Number(detection.trackingId),
-            vehicleCategory,
-            isIndianPlate(plateCandidate) ? plateCandidate : null,
-            Number.isFinite(plateConfidence) ? plateConfidence : null,
-            measurement.speedKmh,
-            measurement.confidence,
-            limit.limitKmh,
-            limit.effectiveFrom,
-            measurement.speedKmh - limit.limitKmh,
-            plateCandidate ? 'Plate Verification Required' : 'NEEDS REVIEW',
-            payload.outputPath || null,
-            vehiclePath,
-            platePath,
-            limit.source,
-            detection.timestamp || isoNow(),
-            isoNow(),
-            trackingEventKey,
-            calibration?.id || null,
-            calibration?.version || null,
-            ocr.engine || null,
-            ocr.status || aggregate.status || 'NOT CAPTURED',
-            Object.keys(aggregate).length ? JSON.stringify(aggregate) : null,
-            ownerMatch.registrationId,
-            ownerMatch.status,
-            fineRule?.id || null,
-            fineRule?.amount ?? null,
-            fineRule?.amount != null ? 'RULE AVAILABLE' : 'NEEDS REVIEW',
-            'INTERNAL VIOLATION RECORD',
-            'Overspeed',
-            'PENDING REVIEW'
-          );
-          createdViolations.push(Number(violationResult.lastInsertRowid));
-        }
-        db.prepare(`
-          UPDATE processing_jobs
-          SET status = 'Completed', progress = 100, error_message = NULL,
-              output_path = ?, completed_at = ?
-          WHERE id = ?
-        `).run(payload.outputPath || null, isoNow(), id);
-        db.exec('COMMIT');
-        audit(req, 'VIDEO_JOB_PROCESSED', 'processing_job', id, {
-          detections: (payload.detections || []).length,
-          speedMeasurements: (payload.speedMeasurements || []).length,
-          violations: createdViolations.length,
-        });
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
-    } catch (error) {
-      db.prepare(`
-        UPDATE processing_jobs
-        SET status = 'Failed', progress = 0, error_message = ?, completed_at = ?
-        WHERE id = ?
-      `).run(error.message, isoNow(), id);
-    }
+  setImmediate(() => {
+    runVideoAnalysisJob(id, opts, actor).catch(() => {});
   });
+  return response;
 });
 
 export default router;

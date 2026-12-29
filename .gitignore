@@ -31,3 +31,7 @@ Thumbs.db
 .vercel/
 models/
 *.sqlite*
+public/vision/
+
+.venv/
+*.pt

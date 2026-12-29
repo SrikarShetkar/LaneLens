@@ -41,3 +41,13 @@
 @media(max-width:550px){.ll-video-panel .ll-panel-head{flex-wrap:wrap}.ll-input-actions{width:100%}.ll-input-actions button{flex:1}.ll-camera{margin:12px}.ll-camera-actions button{width:100%}.ll-drop-actions button{flex:1;min-width:120px}}
 
 @media(max-width:550px){.ll-nav{flex-wrap:wrap;gap:2px}.ll-nav button{padding:7px}.ll-nav button svg{width:15px;height:15px}}
+.ll-browser.ll-recorder{min-height:0;background:transparent}
+@media(max-width:720px){
+  .ll-tracks table,.ll-tracks tbody,.ll-tracks tr{display:block}
+  .ll-tracks thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+  .ll-tracks tr{padding:12px 18px;border-top:1px solid #e1e7ef}
+  .ll-tracks td{display:flex;justify-content:flex-end;align-items:center;gap:6px;flex-wrap:wrap;text-align:right;padding:6px 0;border:0;white-space:normal}
+  .ll-tracks td[data-label]::before{content:attr(data-label);margin-right:auto;color:#576a85;font-size:12px}
+  .ll-tracks td small{width:100%;max-width:none;font-size:12px}
+  .ll-tracks .ll-link{min-height:36px}
+}

@@ -1,11 +1,11 @@
 {
   "framework": "vite",
   "installCommand": "npm ci --ignore-scripts",
-  "buildCommand": "VITE_VERCEL_FRONTEND=true npm run build",
+  "buildCommand": "node scripts/vision-assets.mjs && VITE_VERCEL_FRONTEND=true npm run build",
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/((?!assets/).*)",
+      "source": "/((?!assets/|vision/).*)",
       "destination": "/index.html"
     }
   ],

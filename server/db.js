@@ -15,6 +15,18 @@ if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(dbPath)), { re
 const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
+function ensureColumns(table, definitions) {
+  const existing = new Set(
+    db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name)
+  );
+  for (const [name, definition] of definitions) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+      existing.add(name);
+    }
+  }
+}
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS speed_readings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -607,5 +619,122 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_violations_owner_match
   ON violations(owner_match_status);
 `);
+
+// Additive migrations for automatic calibration, multi-frame OCR consensus,
+// calibrated video evidence, owner snapshots and internal record labels.
+// Existing rows are never dropped or overwritten except the legacy QA test limit.
+ensureColumns('system_settings', [
+  ['default_fine_amount', 'REAL NOT NULL DEFAULT 500'],
+]);
+
+ensureColumns('processing_jobs', [
+  ['stage', 'TEXT'],
+  ['auto_calibration_json', 'TEXT'],
+  ['calibration_status', 'TEXT'],
+  ['physical_scale_established', 'INTEGER'],
+  ['speed_permitted', 'INTEGER'],
+  ['camera_movement_detected', 'INTEGER NOT NULL DEFAULT 0'],
+  ['vehicles_detected', 'INTEGER NOT NULL DEFAULT 0'],
+  ['plates_recognized', 'INTEGER NOT NULL DEFAULT 0'],
+  ['speed_measurements_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ['violation_candidates', 'INTEGER NOT NULL DEFAULT 0'],
+  ['duration_seconds', 'REAL'],
+  ['fps', 'REAL'],
+  ['frame_width', 'INTEGER'],
+  ['frame_height', 'INTEGER'],
+  ['reference_distance_metres', 'REAL'],
+  ['reference_points_json', 'TEXT'],
+  ['hfov_deg', 'REAL'],
+  ['result_summary_json', 'TEXT'],
+  ['preview_frame_path', 'TEXT'],
+]);
+
+ensureColumns('vehicle_detections', [
+  ['ocr_engine', 'TEXT'],
+  ['evidence_frame_path', 'TEXT'],
+  ['plate_raw_text', 'TEXT'],
+  ['plate_engine', 'TEXT'],
+  ['plate_sample_count', 'INTEGER'],
+  ['speed_interval_seconds', 'REAL'],
+  ['speed_sample_count', 'INTEGER'],
+  ['speed_status', 'TEXT'],
+  ['speed_unavailable_reason', 'TEXT'],
+  ['frame_timestamp_seconds', 'REAL'],
+  ['first_seen_seconds', 'REAL'],
+  ['last_seen_seconds', 'REAL'],
+]);
+
+ensureColumns('camera_calibrations', [
+  ['method', 'TEXT'],
+  ['confidence', 'REAL'],
+  ['auto_calibration_json', 'TEXT'],
+]);
+
+ensureColumns('violations', [
+  ['record_label', 'TEXT'],
+  ['owner_name', 'TEXT'],
+  ['owner_mobile_masked', 'TEXT'],
+  ['speed_interval_seconds', 'REAL'],
+  ['speed_sample_count', 'INTEGER'],
+  ['evidence_video_start_seconds', 'REAL'],
+  ['auto_calibration_json', 'TEXT'],
+]);
+
+ensureColumns('challans', [
+  ['record_label', 'TEXT'],
+  ['registration_number', 'TEXT'],
+  ['vehicle_category', 'TEXT'],
+  ['measured_speed_kmh', 'REAL'],
+  ['limit_kmh', 'REAL'],
+  ['violation_reason', 'TEXT'],
+  ['captured_at', 'TEXT'],
+  ['owner_name', 'TEXT'],
+  ['owner_mobile_masked', 'TEXT'],
+  ['vehicle_image_path', 'TEXT'],
+  ['plate_crop_path', 'TEXT'],
+  ['evidence_frame_path', 'TEXT'],
+  ['evidence_video_path', 'TEXT'],
+  ['evidence_video_start_seconds', 'REAL'],
+  ['review_notes', 'TEXT'],
+]);
+
+const INTERNAL_RECORD_LABEL =
+  'INTERNAL VIOLATION RECORD — NOT AN OFFICIAL GOVERNMENT CHALLAN';
+db.prepare(`
+  UPDATE violations
+  SET record_label = ?
+  WHERE record_type = 'INTERNAL VIOLATION RECORD'
+    AND (record_label IS NULL OR record_label = '')
+`).run(INTERNAL_RECORD_LABEL);
+db.prepare(`
+  UPDATE challans
+  SET record_label = ?
+  WHERE record_type = 'INTERNAL VIOLATION RECORD'
+    AND (record_label IS NULL OR record_label = '')
+`).run(INTERNAL_RECORD_LABEL);
+
+db.prepare(`
+  UPDATE system_settings
+  SET default_speed_limit_kmh = 60,
+      default_limit_source = 'Default speed limit (60 km/h)',
+      updated_at = CURRENT_TIMESTAMP
+  WHERE id = 1
+    AND (default_speed_limit_kmh IS NULL
+         OR default_speed_limit_kmh <= 0
+         OR default_limit_source = 'QA test limit')
+`).run();
+db.prepare(`
+  UPDATE system_settings
+  SET default_limit_source = 'Default speed limit (60 km/h)',
+      updated_at = CURRENT_TIMESTAMP
+  WHERE id = 1 AND (default_limit_source IS NULL OR trim(default_limit_source) = '')
+`).run();
+db.prepare(`
+  UPDATE system_settings
+  SET default_limit_effective_from = '2026-01-01',
+      updated_at = CURRENT_TIMESTAMP
+  WHERE id = 1
+    AND (default_limit_effective_from IS NULL OR trim(default_limit_effective_from) = '')
+`).run();
 
 export default db;

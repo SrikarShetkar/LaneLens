@@ -1,7 +1,10 @@
-# Install ONE supported OCR backend after the base requirements.
-# Use the Paddle stack where a compatible paddlepaddle wheel exists for your Python/runtime.
-paddleocr==2.10.0
-paddlepaddle==2.6.2
+# Optional OCR backends.
+# RapidOCR + onnxruntime are ALREADY included in requirements.txt (primary engine, CPU-friendly).
+# Install at most ONE fallback backend below if you want a secondary engine on your platform:
 
-# Alternative maintained CPU backend for runtimes without a PaddlePaddle wheel:
+# Fallback 1: PaddleOCR 3.x + PaddlePaddle (CPU)
+# paddleocr>=3.0,<4
+# paddlepaddle>=3.0
+
+# Fallback 2: EasyOCR (CPU/GPU, pulls PyTorch)
 # easyocr==1.7.2

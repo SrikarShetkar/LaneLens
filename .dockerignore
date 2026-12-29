@@ -10,3 +10,6 @@ computer-vision/*.pt
 computer-vision/__pycache__
 models
 *.zip
+
+.venv
+public/vision

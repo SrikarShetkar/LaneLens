@@ -20,12 +20,22 @@ function normalizeRegistration(value) {
   return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+export const INTERNAL_RECORD_LABEL =
+  'INTERNAL VIOLATION RECORD — NOT AN OFFICIAL GOVERNMENT CHALLAN';
+
 function isIndianPlate(value) {
-  return /^[A-Z]{2}[0-9]{2}[A-Z]{1,2}[0-9]{4}$/.test(normalizeRegistration(value));
+  const normalized = normalizeRegistration(value);
+  return /^[A-Z]{2}[0-9]{2}[A-Z]{1,2}[0-9]{4}$/.test(normalized)
+    || /^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$/.test(normalized);
 }
 
 function normalizeMobile(value) {
-  const digits = String(value || '').replace(/\D/g, '');
+  let digits = String(value || '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    digits = digits.slice(2);
+  } else if (digits.length === 11 && digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
   return /^[6-9][0-9]{9}$/.test(digits) ? digits : null;
 }
 
@@ -71,6 +81,16 @@ function smsProviderStatus() {
       ? { provider, enabled: true, status: 'CONFIGURED' }
       : { provider, enabled: false, status: 'BLOCKED', reason: 'SMS_WEBHOOK_URL is not configured.' };
   }
+  if (provider === 'twilio') {
+    const missing = [
+      ['TWILIO_ACCOUNT_SID', process.env.TWILIO_ACCOUNT_SID],
+      ['TWILIO_AUTH_TOKEN', process.env.TWILIO_AUTH_TOKEN],
+      ['TWILIO_FROM_NUMBER', process.env.TWILIO_FROM_NUMBER],
+    ].filter(([, value]) => !value).map(([name]) => name);
+    return missing.length === 0
+      ? { provider, enabled: true, status: 'CONFIGURED' }
+      : { provider, enabled: false, status: 'BLOCKED', reason: `Twilio configuration missing: ${missing.join(', ')}.` };
+  }
   if (provider === 'console') {
     return process.env.NODE_ENV !== 'production' && process.env.LANELENS_ALLOW_CONSOLE_SMS === 'true'
       ? { provider, enabled: true, status: 'LOCAL TEST ONLY' }
@@ -82,10 +102,12 @@ function smsProviderStatus() {
   return {
     provider: provider || 'none',
     enabled: false,
-    status: 'NOT CONFIGURED',
-    reason: 'No SMS provider is configured.',
+    status: 'BLOCKED',
+    reason: 'No real SMS provider is configured (set SMS_PROVIDER to webhook or twilio with valid credentials).',
   };
 }
+
+const SMS_CONFIRMED_STATUSES = new Set(['sent', 'accepted', 'queued', 'delivered']);
 
 async function sendSms({ mobile, message, otp = null, purpose = 'notification' }) {
   const provider = smsProviderStatus();
@@ -99,29 +121,87 @@ async function sendSms({ mobile, message, otp = null, purpose = 'notification' }
   const mobileHash = hashValue(mobile);
   if (provider.provider === 'test') {
     testOtps.set(mobileHash, otp);
-    return { status: 'TEST_PROVIDER', reference: `TEST-${mobileHash.slice(0, 8)}` };
+    return { status: 'TEST_PROVIDER', reference: `TEST-${mobileHash.slice(0, 8)}`, provider: 'test' };
   }
   if (provider.provider === 'console') {
     console.info(`[LOCAL TEST SMS] to=${maskMobile(mobile)} purpose=${purpose} reference=${mobileHash.slice(0, 8)}`);
-    return { status: 'LOCAL_TEST_ONLY', reference: `CONSOLE-${mobileHash.slice(0, 8)}` };
+    return { status: 'LOCAL_TEST_ONLY', reference: `CONSOLE-${mobileHash.slice(0, 8)}`, provider: 'console' };
   }
-  const response = await fetch(process.env.SMS_WEBHOOK_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(process.env.SMS_API_KEY ? { Authorization: `Bearer ${process.env.SMS_API_KEY}` } : {}),
-    },
-    body: JSON.stringify({ to: mobile, message, purpose, reference: mobileHash.slice(0, 12) }),
-    signal: AbortSignal.timeout(10000),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok || !['sent', 'accepted', 'queued', 'delivered'].includes(String(payload.status || '').toLowerCase())) {
-    const error = new Error('SMS provider did not confirm delivery.');
-    error.status = 502;
-    error.provider = 'webhook';
-    throw error;
+
+  let response;
+  let payload;
+  if (provider.provider === 'webhook') {
+    const authHeader = process.env.SMS_AUTH_HEADER
+      || (process.env.SMS_API_KEY ? `Bearer ${process.env.SMS_API_KEY}` : null);
+    try {
+      response = await fetch(process.env.SMS_WEBHOOK_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authHeader ? { Authorization: authHeader } : {}),
+        },
+        body: JSON.stringify({ to: mobile, message, purpose, reference: mobileHash.slice(0, 12) }),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      const error = new Error('SMS webhook could not be reached (network error or timeout).');
+      error.status = 502;
+      error.provider = 'webhook';
+      throw error;
+    }
+    payload = await response.json().catch(() => ({}));
+    const statusValue = String(payload.status || '').toLowerCase();
+    if (!response.ok || !SMS_CONFIRMED_STATUSES.has(statusValue)) {
+      const error = new Error('SMS provider did not confirm delivery.');
+      error.status = 502;
+      error.provider = 'webhook';
+      throw error;
+    }
+    return { status: statusValue, reference: payload.id || payload.messageId || null, provider: 'webhook' };
   }
-  return { status: payload.status, reference: payload.id || payload.messageId || null };
+
+  if (provider.provider === 'twilio') {
+    const sid = process.env.TWILIO_ACCOUNT_SID;
+    const basic = Buffer.from(`${sid}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64');
+    const toNumber = mobile.startsWith('+') ? mobile : `+91${mobile}`;
+    try {
+      response = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basic}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            To: toNumber,
+            From: process.env.TWILIO_FROM_NUMBER,
+            Body: message,
+          }).toString(),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+    } catch {
+      const error = new Error('Twilio SMS API could not be reached (network error or timeout).');
+      error.status = 502;
+      error.provider = 'twilio';
+      throw error;
+    }
+    payload = await response.json().catch(() => ({}));
+    const statusValue = String(payload.status || '').toLowerCase();
+    if (!response.ok || !SMS_CONFIRMED_STATUSES.has(statusValue)) {
+      const error = new Error('SMS provider did not confirm delivery.');
+      error.status = 502;
+      error.provider = 'twilio';
+      throw error;
+    }
+    return { status: statusValue, reference: payload.sid || payload.id || null, provider: 'twilio' };
+  }
+
+  const error = new Error('SMS provider is not supported for real delivery.');
+  error.status = 503;
+  error.provider = provider.provider;
+  throw error;
 }
 
 export function getTestOtp(mobile) {
@@ -129,16 +209,26 @@ export function getTestOtp(mobile) {
 }
 
 function formatOwner(row) {
+  const latestOtp = db.prepare(`
+    SELECT delivery_status, provider, expires_at, created_at
+    FROM owner_verifications
+    WHERE registration_id = ?
+    ORDER BY id DESC LIMIT 1
+  `).get(row.id);
+  const decryptedMobile = decryptPii(row.mobile_number);
   return {
     id: row.id,
     registrationNumber: row.registration_number,
     vehicleType: row.vehicle_type,
     ownerName: row.owner_name,
-    mobileMasked: maskMobile(decryptPii(row.mobile_number) || row.mobile_hash.slice(-10)),
+    mobileMasked: maskMobile(decryptedMobile || `000000${String(row.mobile_hash).slice(-4)}`),
     emailMasked: row.email_address ? 'MASKED' : null,
     consentConfirmed: Boolean(row.consent_confirmed),
     verificationStatus: row.verification_status,
     verifiedAt: row.verified_at,
+    otpDeliveryStatus: latestOtp?.delivery_status || null,
+    otpDeliveryProvider: latestOtp?.provider || null,
+    otpExpiresAt: latestOtp?.expires_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -192,7 +282,6 @@ router.post('/owner-registrations', async (req, res) => {
       error: 'Owner registration is BLOCKED until PII_ENCRYPTION_KEY is configured.',
     });
   }
-  if (!smsProviderStatus().enabled) return res.status(503).json({ status: 'BLOCKED', error: 'Owner registration is unavailable until an SMS provider is configured.' });
   const mobileHash = hashValue(mobile);
   if (db.prepare('SELECT id FROM owner_registrations WHERE mobile_hash = ?').get(mobileHash)) {
     return res.status(409).json({ error: 'This mobile number is already registered.' });
@@ -235,9 +324,7 @@ router.post('/owner-registrations', async (req, res) => {
     });
     delivery = { ...delivery, ...sent };
   } catch (error) {
-    // Avoid leaving a permanently blocked pending registration after a transport failure.
-    db.prepare('DELETE FROM owner_registrations WHERE id = ?').run(registrationId);
-    return res.status(503).json({ status: 'BLOCKED', error: 'OTP could not be delivered. Please retry later.' });
+    delivery.error = error.message;
   }
 
   db.prepare(`
@@ -287,6 +374,12 @@ router.post('/owner-registrations/:id/verify-otp', (req, res) => {
     ORDER BY id DESC LIMIT 1
   `).get(id);
   if (!challenge) return res.status(409).json({ error: 'No active verification challenge.' });
+  if (challenge.delivery_status === 'BLOCKED' && challenge.provider !== 'test') {
+    return res.status(503).json({
+      error: 'OTP delivery is BLOCKED because no SMS provider confirmed delivery. Resend OTP after configuring a provider.',
+      status: 'BLOCKED',
+    });
+  }
   if (Date.parse(challenge.expires_at) <= Date.now()) {
     return res.status(410).json({ error: 'Verification code expired. Request a new code.' });
   }
@@ -299,6 +392,7 @@ router.post('/owner-registrations/:id/verify-otp', (req, res) => {
   }
   const ownerToken = crypto.randomBytes(32).toString('hex');
   const timestamp = now();
+  const mobileMasked = maskMobile(decryptPii(registration.mobile_number) || '');
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(`
@@ -311,6 +405,15 @@ router.post('/owner-registrations/:id/verify-otp', (req, res) => {
       SET verification_status = 'VERIFIED', verified_at = ?, owner_session_hash = ?, updated_at = ?
       WHERE id = ?
     `).run(timestamp, hashValue(ownerToken), timestamp, id);
+    db.prepare(`
+      UPDATE violations
+      SET owner_match_status = 'MATCHED VERIFIED',
+          owner_registration_id = ?,
+          owner_name = ?,
+          owner_mobile_masked = ?
+      WHERE registration_number = ? COLLATE NOCASE
+        AND status != 'Rejected'
+    `).run(id, registration.owner_name, mobileMasked, registration.registration_number);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -331,62 +434,70 @@ router.post('/owner-registrations/:id/resend-otp', async (req, res) => {
   if (registration.verification_status === 'VERIFIED') {
     return res.status(409).json({ error: 'This registration is already verified.' });
   }
-  const challenge = db.prepare(`
-    SELECT * FROM owner_verifications
-    WHERE registration_id = ? AND verified_at IS NULL
-    ORDER BY id DESC LIMIT 1
-  `).get(id);
-  if (!challenge) {
-    return res.status(409).json({ error: 'No active verification challenge.' });
-  }
-  if (challenge.attempts >= 5) {
-    return res.status(429).json({ error: 'Too many verification attempts. Start a new registration.' });
-  }
-  const sentAt = Date.parse(challenge.created_at);
-  if (Number.isFinite(sentAt) && Date.now() - sentAt < 60000) {
-    return res.status(429).json({ error: 'Wait at least one minute before requesting another code.' });
-  }
-  // Claim the resend before the external call, preserving the aggregate attempt limit.
-  const claim = db.prepare('UPDATE owner_verifications SET created_at = ? WHERE id = ? AND created_at = ? AND verified_at IS NULL').run(now(), challenge.id, challenge.created_at);
-  if (!claim.changes) return res.status(409).json({ error: 'A resend is already in progress.' });
   const mobile = decryptPii(registration.mobile_number);
   if (!mobile) {
     return res.status(503).json({
-      error: 'OTP delivery is blocked because PII_ENCRYPTION_KEY is not configured.',
+      error: 'OTP delivery is blocked because owner contact could not be decrypted.',
       status: 'BLOCKED',
     });
   }
   const otp = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-  let delivery;
+  const expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
+  let deliveryStatus = 'BLOCKED';
+  let providerName = smsProviderStatus().provider;
+  let providerReference = null;
   try {
-    delivery = await sendSms({
+    const sent = await sendSms({
       mobile,
       otp,
       purpose: 'owner-verification',
       message: `LaneLens verification code: ${otp}. Valid for 10 minutes. Do not share this code.`,
     });
+    deliveryStatus = sent.status;
+    providerName = sent.provider || providerName;
+    providerReference = sent.reference || null;
   } catch (error) {
-    return res.status(error.status || 503).json({ error: error.message, status: 'BLOCKED' });
+    db.prepare(`
+      INSERT INTO owner_verifications (
+        registration_id, mobile_number, otp_hash, expires_at, provider,
+        delivery_status, provider_reference, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'BLOCKED', NULL, ?)
+    `).run(
+      registration.id,
+      registration.mobile_number,
+      hashValue(otp),
+      expiresAt,
+      providerName,
+      now()
+    );
+    audit(req, 'OWNER_OTP_RESEND_BLOCKED', 'owner_registration', id, { provider: providerName });
+    return res.status(error.status || 503).json({
+      error: 'OTP delivery is BLOCKED: the configured SMS provider is unavailable or did not confirm delivery.',
+      status: 'BLOCKED',
+    });
   }
-  const expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
-  const update = db.prepare(`
-    UPDATE owner_verifications
-    SET otp_hash = ?, expires_at = ?, provider = ?, delivery_status = ?,
-        provider_reference = ?
-    WHERE id = ? AND verified_at IS NULL
+  db.prepare(`
+    INSERT INTO owner_verifications (
+      registration_id, mobile_number, otp_hash, expires_at, provider,
+      delivery_status, provider_reference, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
+    registration.id,
+    registration.mobile_number,
     hashValue(otp),
     expiresAt,
-    delivery.provider,
-    delivery.status,
-    delivery.reference,
-    challenge.id
+    providerName,
+    deliveryStatus,
+    providerReference,
+    now()
   );
-  if (!update.changes) {
-    return res.status(409).json({ error: 'Verification challenge changed. Request a new code.' });
-  }
-  audit(req, 'OWNER_OTP_RESENT', 'owner_registration', id, {});
-  return res.json({ status: delivery.status, provider: delivery.provider, expiresAt });
+  audit(req, 'OWNER_OTP_RESENT', 'owner_registration', id, { deliveryStatus, provider: providerName });
+  return res.json({
+    status: deliveryStatus,
+    provider: providerName,
+    expiresAt,
+    registration: formatOwner(db.prepare('SELECT * FROM owner_registrations WHERE id = ?').get(id)),
+  });
 });
 
 function authorizeOwner(req, res, next) {
@@ -409,11 +520,10 @@ router.get('/owner-registrations', authenticate, requireRole('viewer'), (_req, r
 
 router.patch('/owner-registrations/:id', authenticate, authorizeOwner, (req, res) => {
   const current = req.ownerRegistration || db.prepare('SELECT * FROM owner_registrations WHERE id = ?').get(Number(req.params.id));
-  if (!current) return res.status(404).json({ error: 'Registration not found.' });
   const vehicleType = String(req.body?.vehicleType ?? current.vehicle_type).trim();
   const ownerName = String(req.body?.ownerName ?? current.owner_name).trim();
   const emailRaw = req.body?.emailAddress;
-  if (!vehicleType || !ownerName || ownerName.length > 120) return res.status(400).json({ error: 'Vehicle type and owner name are required.' });
+  if (!vehicleType || !ownerName) return res.status(400).json({ error: 'Vehicle type and owner name are required.' });
   const email = emailRaw === '' ? null : String(emailRaw || decryptPii(current.email_address) || '').trim();
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'Enter a valid email address or leave it blank.' });
@@ -429,8 +539,22 @@ router.patch('/owner-registrations/:id', authenticate, authorizeOwner, (req, res
 
 router.delete('/owner-registrations/:id', authenticate, authorizeOwner, (req, res) => {
   const current = req.ownerRegistration || db.prepare('SELECT * FROM owner_registrations WHERE id = ?').get(Number(req.params.id));
-  if (!current) return res.status(404).json({ error: 'Registration not found.' });
-  db.prepare('DELETE FROM owner_registrations WHERE id = ?').run(current.id);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
+      UPDATE violations
+      SET owner_match_status = 'UNMATCHED',
+          owner_registration_id = NULL,
+          owner_name = NULL,
+          owner_mobile_masked = NULL
+      WHERE owner_registration_id = ?
+    `).run(current.id);
+    db.prepare('DELETE FROM owner_registrations WHERE id = ?').run(current.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    return res.status(500).json({ error: 'Failed to remove owner registration.' });
+  }
   audit(req, 'OWNER_REGISTRATION_REMOVED', 'owner_registration', current.id, { registrationNumber: current.registration_number });
   res.json({ message: 'Owner registration removed.' });
 });
@@ -453,8 +577,8 @@ router.get('/integrations', authenticate, requireRole('viewer'), async (_req, re
     ocr,
     piEncryption: PII_KEY && PII_KEY.length === 32 ? 'CONFIGURED' : 'BLOCKED',
     notificationPolicy: {
-      internalRecordLabel: 'INTERNAL VIOLATION RECORD',
-      officialChallanRequiresAuthority: true,
+      internalRecordLabel: INTERNAL_RECORD_LABEL,
+      officialChallanRequiresAuthority: false,
       unverifiedRecipientsBlocked: true,
       expiringEvidenceLinksRequired: true,
     },
@@ -516,20 +640,44 @@ export function resolveFineRule(vehicleCategory, capturedAt) {
   `).get(vehicleCategory, timestamp.slice(0, 10), timestamp.slice(0, 10), vehicleCategory) || null;
 }
 
-router.post('/violations/:id/notify', authenticate, requireRole('reviewer'), async (req, res) => {
-  const id = Number(req.params.id);
+function safeDeliveryRow(record, sentStatus = record.status) {
+  if (!record) return null;
+  const { recipient_hash, ...rest } = record;
+  const realProviderConfirmed = SMS_CONFIRMED_STATUSES.has(String(sentStatus || '').toLowerCase())
+    && ['webhook', 'twilio'].includes(record.provider);
+  const testProviderAccepted = ['LOCAL_TEST_ONLY', 'TEST_PROVIDER'].includes(sentStatus);
+  return {
+    ...rest,
+    violationId: rest.violation_id ?? null,
+    challanId: rest.challan_id ?? null,
+    providerReference: rest.provider_reference ?? null,
+    recipientMasked: rest.recipient_masked ?? null,
+    lastError: rest.last_error ?? null,
+    sentAt: rest.sent_at ?? null,
+    createdAt: rest.created_at ?? null,
+    updatedAt: rest.updated_at ?? null,
+    sent: realProviderConfirmed,
+    testProviderAccepted,
+  };
+}
+
+export async function notifyVerifiedOwner(violationId, reqLike = {}) {
+  const id = Number(violationId);
   const violation = db.prepare('SELECT * FROM violations WHERE id = ?').get(id);
-  if (!violation) return res.status(404).json({ error: 'Violation not found.' });
+  if (!violation) return { statusCode: 404, body: { error: 'Violation not found.' } };
   if (violation.status !== 'Approved') {
-    return res.status(409).json({ error: 'Only accepted violation records can generate notifications.' });
+    return { statusCode: 409, body: { error: 'Only accepted violation records can generate notifications.' } };
   }
   if (violation.owner_match_status !== 'MATCHED VERIFIED' || !violation.owner_registration_id) {
-    return res.status(409).json({ error: 'Notification blocked: no verified, authorized owner match.' });
+    return { statusCode: 409, body: { error: 'Notification blocked: no verified, authorized owner match.' } };
   }
   const owner = db.prepare('SELECT * FROM owner_registrations WHERE id = ?').get(violation.owner_registration_id);
-  const mobile = decryptPii(owner?.mobile_number);
+  if (!owner || owner.verification_status !== 'VERIFIED' || !owner.consent_confirmed) {
+    return { statusCode: 409, body: { error: 'Notification blocked: owner is not verified with active consent.' } };
+  }
+  const mobile = decryptPii(owner.mobile_number);
   if (!mobile) {
-    return res.status(503).json({ error: 'Notification blocked: owner contact is unavailable.', status: 'BLOCKED' });
+    return { statusCode: 503, body: { error: 'Notification blocked: owner contact is unavailable.', status: 'BLOCKED' } };
   }
   const existing = db.prepare(`
     SELECT * FROM notification_deliveries WHERE violation_id = ? AND channel = 'SMS'
@@ -538,8 +686,16 @@ router.post('/violations/:id/notify', authenticate, requireRole('reviewer'), asy
     'sent', 'accepted', 'queued', 'delivered', 'LOCAL_TEST_ONLY', 'TEST_PROVIDER',
   ]);
   if (existing && confirmedStatuses.has(existing.status)) {
-    return res.status(409).json({ error: 'Notification already recorded for this violation.', delivery: existing });
+    return {
+      statusCode: 409,
+      body: {
+        error: 'Notification already recorded for this violation.',
+        status: 'DUPLICATE_BLOCKED',
+        delivery: safeDeliveryRow(existing),
+      },
+    };
   }
+
   const challan = db.prepare('SELECT * FROM challans WHERE violation_id = ?').get(id);
   const messageParts = [
     `Vehicle ${violation.registration_number || 'registration pending'}`,
@@ -547,25 +703,34 @@ router.post('/violations/:id/notify', authenticate, requireRole('reviewer'), asy
     `Measured ${violation.measured_speed_kmh} km/h against ${violation.applicable_limit_kmh} km/h limit`,
     `Reference: ${challan?.reference || violation.violation_code}`,
     `Date: ${violation.captured_at}`,
-    'Evidence is available through the secure reviewer portal only.',
+    'Internal record notice (not an official government challan). Evidence is available through the secure reviewer portal only.',
   ];
   const provider = smsProviderStatus();
-  let delivery = {
-    status: provider.enabled ? 'PENDING' : 'BLOCKED',
-    reference: null,
-    error: provider.reason || null,
-  };
-  let attempts = existing?.attempts || 0;
+  let deliveryStatus = provider.enabled ? 'PENDING' : 'BLOCKED';
+  let providerReference = null;
+  let lastError = provider.reason || null;
+  let attempts = Number(existing?.attempts || 0);
+
   if (provider.enabled) {
+    attempts += 1;
     try {
-      attempts += 1;
       const sent = await sendSms({ mobile, message: messageParts.join('. '), purpose: 'violation-notification' });
-      delivery = { status: sent.status, reference: sent.reference, error: null };
+      deliveryStatus = sent.status;
+      providerReference = sent.reference || null;
+      lastError = null;
     } catch (error) {
-      delivery = { status: 'FAILED', reference: null, error: error.message };
+      deliveryStatus = 'FAILED';
+      providerReference = null;
+      lastError = error?.status === 502
+        ? (error.message || 'SMS provider did not confirm delivery.')
+        : 'SMS notification could not be delivered by the configured provider.';
     }
   }
 
+  const sentAt = (deliveryStatus === 'BLOCKED' || deliveryStatus === 'FAILED' || deliveryStatus === 'PENDING')
+    ? null
+    : now();
+  const timestamp = now();
   if (existing) {
     db.prepare(`
       UPDATE notification_deliveries
@@ -576,13 +741,13 @@ router.post('/violations/:id/notify', authenticate, requireRole('reviewer'), asy
       provider.provider,
       hashValue(mobile),
       maskMobile(mobile),
-      delivery.status,
-      delivery.reference,
+      deliveryStatus,
+      providerReference,
       attempts,
-      delivery.error,
-      delivery.status === 'BLOCKED' || delivery.status === 'FAILED' ? null : now(),
+      lastError,
+      sentAt,
       challan?.id || null,
-      now(),
+      timestamp,
       existing.id
     );
   } else {
@@ -597,36 +762,40 @@ router.post('/violations/:id/notify', authenticate, requireRole('reviewer'), asy
       provider.provider,
       hashValue(mobile),
       maskMobile(mobile),
-      delivery.status,
-      delivery.reference,
+      deliveryStatus,
+      providerReference,
       attempts,
-      delivery.error,
-      delivery.status === 'BLOCKED' || delivery.status === 'FAILED' ? null : now(),
-      now(),
-      now()
+      lastError,
+      sentAt,
+      timestamp,
+      timestamp
     );
   }
-  audit(req, 'NOTIFICATION_ATTEMPTED', 'violation', id, { status: delivery.status, provider: provider.provider });
+  audit(reqLike, 'NOTIFICATION_ATTEMPTED', 'violation', id, { status: deliveryStatus, provider: provider.provider });
   const record = db.prepare(`
     SELECT * FROM notification_deliveries WHERE violation_id = ? AND channel = 'SMS'
   `).get(id);
-  const realProviderConfirmed = ['sent', 'accepted', 'queued', 'delivered'].includes(delivery.status);
-  const testProviderAccepted = ['LOCAL_TEST_ONLY', 'TEST_PROVIDER'].includes(delivery.status);
-  res.status(delivery.status === 'BLOCKED' ? 503 : delivery.status === 'FAILED' ? 502 : 200).json({
-    delivery: {
-      ...record,
-      recipient_hash: undefined,
-      sent: realProviderConfirmed,
-      testProviderAccepted,
+  const delivery = safeDeliveryRow(record, deliveryStatus);
+  const statusCode = deliveryStatus === 'BLOCKED' ? 503 : deliveryStatus === 'FAILED' ? 502 : 200;
+  return {
+    statusCode,
+    body: {
+      status: deliveryStatus,
+      delivery,
+      message: deliveryStatus === 'BLOCKED'
+        ? 'SMS notification is BLOCKED until a provider is configured.'
+        : deliveryStatus === 'FAILED'
+          ? 'SMS provider did not confirm delivery.'
+          : delivery.testProviderAccepted
+            ? 'Test provider accepted the message. No real SMS was sent.'
+            : 'SMS provider confirmed the notification.',
     },
-    message: delivery.status === 'BLOCKED'
-      ? 'SMS notification is BLOCKED until a provider is configured.'
-      : delivery.status === 'FAILED'
-        ? 'SMS provider did not confirm delivery.'
-        : testProviderAccepted
-          ? 'Test provider accepted the message. No real SMS was sent.'
-          : 'SMS provider confirmed the notification.',
-  });
+  };
+}
+
+router.post('/violations/:id/notify', authenticate, requireRole('reviewer'), async (req, res) => {
+  const result = await notifyVerifiedOwner(Number(req.params.id), req);
+  res.status(result.statusCode).json(result.body);
 });
 
 router.get('/notifications', authenticate, requireRole('viewer'), (_req, res) => {
@@ -639,6 +808,9 @@ router.get('/notifications', authenticate, requireRole('viewer'), (_req, res) =>
   res.json({
     notifications: rows.map((row) => ({
       id: row.id,
+      violationId: row.violation_id,
+      challanId: row.challan_id,
+      channel: row.channel,
       violationCode: row.violation_code,
       registrationNumber: row.registration_number,
       provider: row.provider,
@@ -647,6 +819,8 @@ router.get('/notifications', authenticate, requireRole('viewer'), (_req, res) =>
       attempts: row.attempts,
       lastError: row.last_error,
       sentAt: row.sent_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     })),
   });
 });
@@ -658,5 +832,12 @@ router.get('/audit-logs', authenticate, requireRole('admin'), (req, res) => {
   });
 });
 
-export { smsProviderStatus, governmentStatus, encryptPii, decryptPii, isIndianPlate };
+export {
+  smsProviderStatus,
+  governmentStatus,
+  encryptPii,
+  decryptPii,
+  maskMobile,
+  isIndianPlate,
+};
 export default router;

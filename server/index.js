@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import { SERVER_CONFIG } from './config.js';
 import operationsRouter from './routes/operations.js';
-import complianceRouter from './routes/compliance.js';
+import complianceRouter, { smsProviderStatus } from './routes/compliance.js';
 import db from './db.js';
 import {
   authStatus,
@@ -16,6 +16,13 @@ import {
   audit,
   publicUser,
 } from './auth.js';
+
+// One worker owns this SQLite database. A restarted process cannot resume an
+// in-memory CV stream. Leave the source intact for an explicit retry.
+for (const table of ['processing_jobs', 'recorded_video_validations']) {
+  db.prepare(`UPDATE ${table} SET status = 'Failed', error_message = ?
+              WHERE status = 'Processing'`).run('Interrupted by server restart. Run analysis again.');
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -33,7 +40,7 @@ const corsOrigins = (process.env.CORS_ORIGIN || '')
 app.use(cors({
   origin: corsOrigins.length ? corsOrigins : false,
 }));
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 if (process.env.LANELENS_SERVE_UI !== 'true') app.get('/', (_req, res) => {
   res.json({
@@ -109,6 +116,13 @@ authRouter.get('/me', (req, res) => {
 
 app.use('/api/auth', authRouter);
 app.use('/api', authenticate, operationsRouter);
+// The UI operates inside the authenticated workspace. Block unserviceable registrations
+// before storing personal details, while allowing retries for existing owners.
+app.post('/api/owner-registrations', (_req, res, next) => {
+  const sms = smsProviderStatus();
+  if (!sms.enabled) return res.status(503).json({ status: 'BLOCKED', error: sms.reason });
+  next();
+});
 app.use('/api', complianceRouter);
 
 if (process.env.LANELENS_SERVE_UI === 'true') {

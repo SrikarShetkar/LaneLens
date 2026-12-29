@@ -4,4 +4,6 @@ python-multipart==0.0.20
 opencv-python-headless==4.11.0.86
 numpy==2.2.5
 ultralytics==8.3.127
+rapidocr>=3.10,<4
+onnxruntime>=1.20
 lap>=0.5.12

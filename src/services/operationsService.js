@@ -29,17 +29,43 @@ async function request(path, options = {}) {
   } catch (error) {
     const cause = error?.cause;
     const causeDetail = cause?.code || cause?.message;
-    throw new Error(
+    const networkError = new Error(
       causeDetail
         ? `Backend request failed: ${error.message} (${causeDetail})`
         : `Backend request failed: ${error.message}`
     );
+    networkError.status = 0;
+    networkError.payload = null;
+    throw networkError;
   }
-  const payload = await response.json().catch(() => null);
+  const text = await response.text();
+  let payload = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = { raw: text };
+    }
+  }
+  if (response.status === 401 && localStorage.getItem('lanelens_token') && path !== '/auth/login') {
+    localStorage.removeItem('lanelens_token');
+    localStorage.removeItem('lanelens_user');
+    window.dispatchEvent(new Event('lanelens:expired'));
+  }
+  if (response.ok && (!payload || 'raw' in payload)) {
+    throw new Error('The API did not return JSON. Check the backend address.');
+  }
   if (!response.ok) {
-    throw new Error(payload?.error || payload?.detail || `Request failed with status ${response.status}`);
+    const message = payload?.error || payload?.detail || (
+      typeof payload?.raw === 'string' && payload.raw.trim()
+        ? payload.raw.slice(0, 300)
+        : `Request failed with status ${response.status}`
+    );
+    const error = new Error(message);
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
   }
-  if (payload === null) throw new Error('Backend returned a non-JSON response. Check the API configuration.');
   return payload;
 }
 
@@ -97,27 +123,42 @@ export function connectCamera(id, sourceUri) {
 
 export function detectLiveFrame({
   image,
-  cameraId,
-  cameraLabel,
+  cameraId = null,
+  cameraLabel = 'Browser webcam',
   confidence = 0.25,
   timestamp,
   sessionId,
+  autoCalibrate = true,
+  referenceDistanceMetres,
+  referencePoints,
+  hfovDeg,
   cameraStable,
   cameraSignature,
 }) {
+  const body = {
+    image,
+    cameraId: cameraId ?? null,
+    cameraLabel,
+    confidence,
+    timestamp,
+    sessionId,
+    autoCalibrate,
+  };
+  if (cameraStable !== undefined) body.cameraStable = cameraStable;
+  if (cameraSignature !== undefined) body.cameraSignature = cameraSignature;
+  if (referenceDistanceMetres !== undefined && referenceDistanceMetres !== null && referenceDistanceMetres !== '') {
+    body.referenceDistanceMetres = referenceDistanceMetres;
+  }
+  if (Array.isArray(referencePoints) && referencePoints.length >= 2) {
+    body.referencePoints = referencePoints.slice(0, 2);
+  }
+  if (hfovDeg !== undefined && hfovDeg !== null && hfovDeg !== '') {
+    body.hfovDeg = hfovDeg;
+  }
   return request('/live/detect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      image,
-      cameraId,
-      cameraLabel,
-      confidence,
-      timestamp,
-      sessionId,
-      cameraStable,
-      cameraSignature,
-    }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -194,8 +235,39 @@ export function fetchProcessingJobs() {
   return request('/processing/jobs');
 }
 
+export function fetchProcessingJob(jobId) {
+  return request(`/processing/jobs/${jobId}`);
+}
+
 export function fetchJobDetections(jobId) {
   return request(`/processing/jobs/${jobId}/detections`);
+}
+
+export function analyzeVideoFile(file, {
+  referenceDistanceMetres,
+  referencePoints,
+  hfovDeg,
+  cameraId,
+  confidence,
+} = {}) {
+  const form = new FormData();
+  form.append('video', file);
+  if (referenceDistanceMetres !== undefined && referenceDistanceMetres !== null && referenceDistanceMetres !== '') {
+    form.append('referenceDistanceMetres', String(referenceDistanceMetres));
+  }
+  if (Array.isArray(referencePoints) && referencePoints.length >= 2) {
+    form.append('referencePoints', JSON.stringify(referencePoints.slice(0, 2)));
+  }
+  if (hfovDeg !== undefined && hfovDeg !== null && hfovDeg !== '') {
+    form.append('hfovDeg', String(hfovDeg));
+  }
+  if (cameraId !== undefined && cameraId !== null && cameraId !== '') {
+    form.append('cameraId', String(cameraId));
+  }
+  if (confidence !== undefined && confidence !== null && confidence !== '') {
+    form.append('confidence', String(confidence));
+  }
+  return request('/videos/analyze', { method: 'POST', body: form });
 }
 
 export function reviewViolation(id, body) {
@@ -221,15 +293,17 @@ export function uploadVideo(file, cameraId) {
   return request('/processing/jobs/upload', { method: 'POST', body: form });
 }
 
-export function startProcessing(jobId, {
-  confidence = 0.25,
-  cameraStable = false,
-  videoValidationRunId = null,
-} = {}) {
+export function startProcessing(jobId, body = {}) {
+  const payload = { ...body };
+  if (Array.isArray(payload.referencePoints) && payload.referencePoints.length >= 2) {
+    payload.referencePoints = payload.referencePoints.slice(0, 2);
+  } else if (payload.referencePoints !== undefined && payload.referencePoints !== null) {
+    payload.referencePoints = null;
+  }
   return request(`/processing/jobs/${jobId}/process`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ confidence, cameraStable, videoValidationRunId }),
+    body: JSON.stringify(payload),
   });
 }
 

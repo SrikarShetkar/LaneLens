@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AlertCircle, RefreshCw } from 'lucide-react';
+import FixedCamera from './pages/FixedCamera';
+import CameraSetup from './pages/CameraSetup';
 import Navbar from './components/Navbar';
 import LoginScreen from './components/LoginScreen';
 import LiveMonitoring from './pages/LiveMonitoring';
@@ -50,7 +52,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!FRONTEND_PREVIEW) initialize();
+    if (FRONTEND_PREVIEW) return;
+    initialize();
+    const expire = () => setUser(null);
+    window.addEventListener('lanelens:expired', expire);
+    return () => window.removeEventListener('lanelens:expired', expire);
   }, [initialize]);
 
   function signOut() {
@@ -104,11 +110,13 @@ export default function App() {
         <Navbar user={user} onSignOut={signOut} />
         <main className="main-content">
           <Routes>
-            <Route path="/" element={<LiveMonitoring />} />
-            <Route path="/violations" element={<Violations />} />
-            <Route path="/settings" element={<Settings />} />
+            <Route path="/" element={<LiveMonitoring user={user} />} />
+            <Route path="/violations" element={<Violations user={user} />} />
+            <Route path="/settings" element={<Settings user={user} />} />
             <Route path="/challans" element={<Navigate to="/violations" replace />} />
-            <Route path="/video-validation" element={<Navigate to="/" replace />} />
+            <Route path="/video-validation" element={<Navigate to="/calibration" replace />} />
+            {user.role === 'admin' && <Route path="/camera-setup" element={<CameraSetup />} />}
+            {['operator','admin'].includes(user.role) && <Route path="/calibration" element={<FixedCamera />} />}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>

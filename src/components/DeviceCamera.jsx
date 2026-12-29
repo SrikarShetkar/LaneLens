@@ -97,7 +97,7 @@ export default function DeviceCamera({onFile,onClose}){
     <div className="ll-camera-actions">
       {state==='ready'&&<button className="ll-primary" onClick={start}><Circle size={18} fill="currentColor"/> Start recording</button>}
       {state==='recording'&&<button className="ll-primary ll-stop" onClick={stop}><Square size={16} fill="currentColor"/> Stop & use recording</button>}
-      <p>Up to 30 seconds · No microphone · Saved on this device. For speed estimation, keep the camera fixed and measure the road gate distance.</p>
+      <p>Up to 30 seconds · No microphone. For speed estimation, keep the camera fixed and measure the road gate distance.</p>
     </div>
   </section>;
 }

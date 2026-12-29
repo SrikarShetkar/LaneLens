@@ -6,7 +6,7 @@ export async function loadDetector() {
     const tf=await import('@tensorflow/tfjs');
     const coco=await import('@tensorflow-models/coco-ssd');
     await tf.ready();
-    return coco.load({base:'lite_mobilenet_v2'});
+    return coco.load({base:'lite_mobilenet_v2',modelUrl:'/vision/model.json'});
   })().catch(e=>{detectorPromise=null;throw e;});
   return detectorPromise;
 }
@@ -14,7 +14,7 @@ let workerPromise;
 async function ocrWorker() {
   if(!workerPromise) workerPromise=(async()=>{
     const {createWorker,PSM}=await import('tesseract.js');
-    const worker=await createWorker('eng',1,{workerPath:workerUrl,workerBlobURL:false});
+    const worker=await createWorker('eng',1,{workerPath:workerUrl,workerBlobURL:false,corePath:location.origin+'/vision',langPath:location.origin+'/vision'});
     await worker.setParameters({tessedit_char_whitelist:'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',tessedit_pageseg_mode:PSM.SPARSE_TEXT});
     return worker;
   })().catch(e=>{workerPromise=null;throw e;});
