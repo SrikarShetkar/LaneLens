@@ -51,3 +51,22 @@
   .ll-tracks td small{width:100%;max-width:none;font-size:12px}
   .ll-tracks .ll-link{min-height:36px}
 }
+.ll-browser .ll-sample{display:flex;background:none;color:#bcd5ff;margin:14px auto 0;border:1px solid #6e8bb5;padding:10px 14px}
+.ll-browser .ll-sample:hover{background:#253651}
+.ll-explanation{font-size:13px;margin:12px 18px;padding:12px;color:#18418b;background:#edf4ff;border-radius:8px;line-height:1.5}
+.ll-inference{display:flex;align-items:flex-start;gap:10px;margin:18px 20px 0;color:#24334b;cursor:pointer;font-size:13px}
+.ll-inference small{display:block;line-height:1.45;margin-top:5px;color:#61708b;font-size:12px}
+.ll-inference input{width:17px;height:17px;accent-color:#2457d6;flex-shrink:0}
+.ll-records td:last-child{white-space:normal;min-width:205px}
+.ll-records button{margin:3px 0}
+@media(max-width:850px){
+  .ll-records table,.ll-records tbody{display:block}
+  .ll-records thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+  .ll-records tr{display:grid;grid-template-columns:1fr 1fr;padding:14px;border-top:1px solid #e1e7ef}
+  .ll-records td{padding:6px;border:0;white-space:normal;overflow-wrap:anywhere}
+  .ll-records td:nth-child(3)::before{content:'Speed · '}
+  .ll-records td:nth-child(4)::before{content:'Limit · '}
+  .ll-records td:nth-child(n+5){grid-column:1/-1}
+  .ll-records td:last-child{display:flex;flex-wrap:wrap;gap:5px}
+  .ll-records td:last-child button{font-size:12px;flex:1 1 120px}
+}

@@ -5,7 +5,7 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/((?!assets/|vision/).*)",
+      "source": "/((?!assets/|vision/|road-test[.]webm).*)",
       "destination": "/index.html"
     }
   ],

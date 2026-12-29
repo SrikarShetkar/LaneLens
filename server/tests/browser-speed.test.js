@@ -61,3 +61,11 @@ test('plate-only tracking has real track IDs but never creates a speed or oversp
  assert.equal(tracks.size,1);
  assert.throws(()=>createPrototypeChallan({vehicle:'car',overspeed:false},'ZZ99AA1234',true));
 });
+
+test('only the YOLO configuration accepts vehicle scores below 0.5',()=>{
+ const car={class:'car',score:.42,bbox:[.43,.1,.14,.18]};
+ assert.equal(createPlateTracker().update([car],0).tracks.length,0);
+ assert.equal(createPlateTracker(.2,.25).update([car],0).tracks.length,1);
+ assert.equal(createPlateTracker(.2,.25).update([{...car,score:.24}],0).tracks.length,0);
+ assert.throws(()=>createPlateTracker(.2,0));
+});

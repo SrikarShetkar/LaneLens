@@ -37,8 +37,8 @@ function iou(a,b) {
   return x*y/(a[2]*a[3]+b[2]*b[3]-x*y || 1);
 }
 const ground = box => ({x:box[0]+box[2]/2,y:box[1]+box[3]});
-function createTracker({points,distance,limit,interval=.2,plateOnly=false}) {
-  if ((!plateOnly && (!validateGates(points) || !Number.isFinite(distance) || distance < 2 || distance > 150 ||
+function createTracker({points,distance,limit,interval=.2,plateOnly=false,minScore=.5}) {
+  if (![.25,.5].includes(minScore) || (!plateOnly && (!validateGates(points) || !Number.isFinite(distance) || distance < 2 || distance > 150 ||
       !Number.isFinite(limit) || limit < 5 || limit > 200)) || !Number.isFinite(interval) || interval <= 0) throw new Error('Invalid calibration.');
   const gates=plateOnly?[]:[points.slice(0,2),points.slice(2,4)];
   let tracks=[], nextId=1, lastTime=-Infinity;
@@ -47,7 +47,7 @@ function createTracker({points,distance,limit,interval=.2,plateOnly=false}) {
       if (!Number.isFinite(time) || time<=lastTime) throw new Error('Frame timestamps must strictly increase.');
       lastTime=time;
       tracks=tracks.filter(track=>time-track.time<=Math.max(.65,interval*2.5));
-      const boxes=detections.filter(d=>VEHICLE_CLASSES.has(d.class) && d.score>=.5 && d.bbox.length===4 && d.bbox.every(Number.isFinite) && d.bbox[2]>0 && d.bbox[3]>0);
+      const boxes=detections.filter(d=>VEHICLE_CLASSES.has(d.class) && d.score>=minScore && d.bbox.length===4 && d.bbox.every(Number.isFinite) && d.bbox[2]>0 && d.bbox[3]>0);
       const pairs=[];
       for(let i=0;i<tracks.length;i++) for(let j=0;j<boxes.length;j++){
         const old=tracks[i], det=boxes[j], p=ground(old.bbox),q=ground(det.bbox);
@@ -86,7 +86,7 @@ function createTracker({points,distance,limit,interval=.2,plateOnly=false}) {
 }
 export function createSpeedTracker(options){return createTracker(options);}
 // Plate scans track vehicles without fabricating calibration or speed.
-export function createPlateTracker(interval=.2){return createTracker({plateOnly:true,interval});}
+export function createPlateTracker(interval=.2,minScore=.5){return createTracker({plateOnly:true,interval,minScore});}
 export function createPrototypeChallan(event,plate,confirmed) {
   const registration=normalizePlate(plate);
   if(!event?.overspeed || !Number.isFinite(event.speed) || !Number.isFinite(event.limit) || !Number.isFinite(event.at) || !Number.isFinite(event.lower) || event.lower<=event.limit || !platePattern.test(registration) || !confirmed) throw new Error('A measured overspeed and visually confirmed registration are required.');
